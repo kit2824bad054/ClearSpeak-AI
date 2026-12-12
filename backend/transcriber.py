@@ -7,9 +7,12 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import librosa
+import numpy as np
 from faster_whisper import WhisperModel
 
 DEFAULT_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "base")
+TARGET_SAMPLE_RATE = 16000
 
 _model_lock = threading.Lock()
 _cached_models: dict[str, WhisperModel] = {}
@@ -25,14 +28,28 @@ def get_whisper_model(model_size: str = DEFAULT_MODEL_SIZE) -> WhisperModel:
         return _cached_models[model_size]
 
 
+def _prepare_audio_input(audio_input: str | Path | np.ndarray) -> str | np.ndarray:
+    """Decode local audio files into a 16 kHz mono float32 array to avoid PyAV kwargs issues."""
+    if isinstance(audio_input, np.ndarray):
+        return np.asarray(audio_input, dtype=np.float32).reshape(-1)
+
+    path = Path(audio_input)
+    if path.is_file():
+        samples, _ = librosa.load(str(path), sr=TARGET_SAMPLE_RATE, mono=True)
+        return np.asarray(samples, dtype=np.float32).reshape(-1)
+
+    return str(audio_input)
+
+
 def transcribe_audio(
-    audio_path: str | Path,
+    audio_path: str | Path | np.ndarray,
     model_size: str = DEFAULT_MODEL_SIZE,
 ) -> dict[str, Any]:
-    """Transcribe an audio file and return text + word-level timestamps."""
+    """Transcribe an audio file or 16 kHz float32 array and return text + word-level timestamps."""
     model = get_whisper_model(model_size)
+    audio_payload = _prepare_audio_input(audio_path)
     segments_iter, info = model.transcribe(
-        str(audio_path),
+        audio_payload,
         word_timestamps=True,
     )
 

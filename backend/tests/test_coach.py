@@ -130,7 +130,7 @@ class TestSpeechCoach(unittest.TestCase):
             os.environ, {"GEMINI_API_KEY": "test-key-123"}, clear=False
         ), patch.object(coach.genai, "Client", FakeClient):
             with self.assertRaises(HTTPException) as ctx:
-                main.chat_with_coach(payload)
+                main.chat_with_coach(payload, current_user={"id": 1})
 
         self.assertEqual(ctx.exception.status_code, 429)
         self.assertIn("rate limit", ctx.exception.detail.lower())
@@ -143,7 +143,7 @@ class TestSpeechCoach(unittest.TestCase):
         )
 
         with patch.object(main, "ask_speech_coach", return_value="Nice work at 78.5/100!"):
-            res = main.chat_with_coach(payload)
+            res = main.chat_with_coach(payload, current_user={"id": 1})
 
         self.assertEqual(res, {"reply": "Nice work at 78.5/100!"})
 

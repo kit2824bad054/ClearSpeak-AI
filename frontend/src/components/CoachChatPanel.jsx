@@ -1,4 +1,9 @@
+import { motion } from "framer-motion";
+import { Bot, Loader2, Send, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useAuth } from "../context/AuthContext";
+import { Button } from "./ui/button";
+import { Card } from "./ui/card";
 
 const SUGGESTED_QUESTIONS = [
   "How can I improve my clarity score?",
@@ -19,6 +24,7 @@ export default function CoachChatPanel({
   const [input, setInput] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState("");
+  const { authFetch } = useAuth();
 
   const abortRef = useRef(null);
   const timedOutRef = useRef(false);
@@ -47,7 +53,7 @@ export default function CoachChatPanel({
 
     if (!backendConnected) {
       setError(
-        "Backend is disconnected. Start the backend server and click Retry at the top."
+        "Backend is disconnected. Start the backend server and click Retry."
       );
       return;
     }
@@ -82,7 +88,7 @@ export default function CoachChatPanel({
     }, CHAT_TIMEOUT_MS);
 
     try {
-      const response = await fetch(`${apiBaseUrl}/chat`, {
+      const response = await authFetch("/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -112,7 +118,6 @@ export default function CoachChatPanel({
         { role: "assistant", content: data.reply },
       ]);
     } catch (err) {
-      // Restore question in input and remove optimistic message if request failed
       setMessages((prev) => prev.slice(0, -1));
       setInput(question);
 
@@ -141,63 +146,69 @@ export default function CoachChatPanel({
   };
 
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h3 className="text-base font-semibold text-slate-900">
-            Ask ClearSpeak AI Coach
-          </h3>
-          <p className="text-xs text-slate-500">
-            Ask follow-up questions about your score, fillers, pace, or get a
-            quick practice exercise.
-          </p>
+    <Card className="p-5 sm:p-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-3">
+          <div className="bg-brand-gradient flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white shadow-sm">
+            <Bot className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Ask ClearSpeak AI Coach
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Get data-backed coaching based on your clarity score, pace, and
+              transcript.
+            </p>
+          </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
           {!hasReport && onLoadSampleReport && (
-            <button
-              type="button"
-              onClick={onLoadSampleReport}
-              className="w-fit cursor-pointer rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700"
-            >
-              Try Sample Report
-            </button>
+            <Button size="sm" onClick={onLoadSampleReport}>
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Try Sample Report</span>
+            </Button>
           )}
 
           {messages.length > 0 && (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={() => {
                 setMessages([]);
                 setError("");
               }}
               disabled={isSending}
-              className="w-fit cursor-pointer text-xs font-medium text-slate-500 hover:text-slate-800 disabled:opacity-50"
             >
-              Clear chat
-            </button>
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Clear chat</span>
+            </Button>
           )}
         </div>
       </div>
 
       {/* Privacy Notice */}
-      <div className="mt-3 rounded-xl border border-indigo-100 bg-indigo-50/70 px-3.5 py-2.5 text-xs text-indigo-900">
-        <strong>AI Privacy Notice:</strong> When you send a message, your
-        speech transcript and report numbers are sent to an external AI service
-        (Google Gemini) to generate coaching feedback.
+      <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-indigo-200/70 bg-indigo-50/70 px-3.5 py-2.5 text-xs text-indigo-950 dark:border-indigo-900/60 dark:bg-indigo-950/35 dark:text-indigo-200">
+        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-teal-400" />
+        <p>
+          <strong>AI Privacy Notice:</strong> When you send a message, your
+          speech transcript and report metrics are sent to an external AI service
+          (Google Gemini) to generate coaching feedback.
+        </p>
       </div>
 
       {!hasReport && (
-        <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+        <div className="mt-3 rounded-xl border border-dashed border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-300">
           Record or upload an audio clip first — or click{" "}
-          <strong>Try Sample Report</strong> above to preview the full report
-          and test the AI Coach right away.
+          <strong>Try Sample Report</strong> above to preview the charts and test
+          the AI Coach immediately.
         </div>
       )}
 
       {/* Suggested Questions */}
       <div className="mt-4">
-        <p className="mb-2 text-xs font-medium text-slate-500">
+        <p className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
           Suggested questions:
         </p>
         <div className="flex flex-wrap gap-2">
@@ -207,7 +218,7 @@ export default function CoachChatPanel({
               type="button"
               onClick={() => sendQuestion(q)}
               disabled={isSending}
-              className="cursor-pointer rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-left text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-full border border-slate-200 bg-slate-50/90 px-3 py-1.5 text-left text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:border-teal-500/60 dark:hover:bg-slate-800 dark:hover:text-teal-300"
             >
               {q}
             </button>
@@ -217,10 +228,13 @@ export default function CoachChatPanel({
 
       {/* Chat Messages */}
       {messages.length > 0 && (
-        <div className="mt-4 max-h-80 space-y-3 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3.5">
+        <div className="mt-4 max-h-80 space-y-3 overflow-y-auto rounded-2xl border border-slate-200/70 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/50">
           {messages.map((msg, idx) => (
-            <div
+            <motion.div
               key={idx}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.25 }}
               className={`flex ${
                 msg.role === "user" ? "justify-end" : "justify-start"
               }`}
@@ -228,19 +242,20 @@ export default function CoachChatPanel({
               <div
                 className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
                   msg.role === "user"
-                    ? "bg-indigo-600 text-white"
-                    : "border border-slate-200 bg-white text-slate-800"
+                    ? "bg-gradient-to-r from-indigo-600 to-teal-500 text-white shadow-sm"
+                    : "border border-slate-200 bg-white text-slate-800 shadow-2xs dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
                 }`}
               >
                 {msg.content}
               </div>
-            </div>
+            </motion.div>
           ))}
 
           {isSending && (
             <div className="flex justify-start">
-              <div className="rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-500">
-                Coach is thinking...
+              <div className="inline-flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-teal-400" />
+                <span>Coach is thinking...</span>
               </div>
             </div>
           )}
@@ -249,7 +264,7 @@ export default function CoachChatPanel({
 
       {/* Error Message */}
       {error && (
-        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
           <strong>Could not get coach reply:</strong> {error}
         </div>
       )}
@@ -266,16 +281,22 @@ export default function CoachChatPanel({
           placeholder="Ask a question about your speech..."
           disabled={isSending}
           maxLength={1000}
-          className="flex-1 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
+          className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-2.5 text-sm text-slate-900 transition placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-teal-400 dark:focus:bg-slate-800"
         />
-        <button
-          type="submit"
-          disabled={isSending || !input.trim()}
-          className="inline-flex cursor-pointer items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          {isSending ? "Sending..." : "Ask Coach"}
-        </button>
+        <Button type="submit" disabled={isSending || !input.trim()} size="lg">
+          {isSending ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>Sending...</span>
+            </>
+          ) : (
+            <>
+              <Send className="h-4 w-4" />
+              <span>Ask Coach</span>
+            </>
+          )}
+        </Button>
       </form>
-    </section>
+    </Card>
   );
 }

@@ -81,6 +81,35 @@ class TestTranscriber(unittest.TestCase):
         self.assertEqual(len(result["segments"]), 1)
         self.assertEqual(len(result["segments"][0]["words"]), 3)
 
+    def test_transcribe_audio_with_real_wav_file_decodes_to_float32_array(self):
+        fake_segments = [SimpleNamespace(start=0.0, end=1.0, text="Test", words=[])]
+        fake_info = SimpleNamespace(language="en", duration=1.0)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wav_path = Path(tmp_dir) / "sample.wav"
+            _write_wav(wav_path, duration_sec=1.0, amplitude=0.25)
+
+            with patch.object(transcriber, "get_whisper_model") as mock_get_model:
+                mock_model = mock_get_model.return_value
+                mock_model.transcribe.return_value = (iter(fake_segments), fake_info)
+
+                result = transcriber.transcribe_audio(wav_path, model_size="tiny")
+
+        args, kwargs = mock_model.transcribe.call_args
+        self.assertIsInstance(args[0], np.ndarray)
+        self.assertEqual(args[0].dtype, np.float32)
+        self.assertEqual(args[0].ndim, 1)
+        self.assertEqual(kwargs, {"word_timestamps": True})
+        self.assertEqual(result["text"], "Test")
+
+
+TEST_USER = {
+    "id": 1,
+    "name": "Test User",
+    "email": "test@example.com",
+    "created_at": "2026-12-12T00:00:00+00:00",
+}
+
 
 class TestAnalyzeEndpoint(unittest.TestCase):
     def test_cors_allows_frontend_origin(self):
@@ -93,14 +122,14 @@ class TestAnalyzeEndpoint(unittest.TestCase):
     def test_rejects_empty_file_with_clear_error(self):
         upload = _make_upload_file(b"")
         with self.assertRaises(HTTPException) as ctx:
-            main.analyze_audio(upload)
+            main.analyze_audio(upload, current_user=TEST_USER)
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("empty", ctx.exception.detail.lower())
 
     def test_rejects_unsupported_content_type(self):
         upload = _make_upload_file(b"not audio", filename="notes.txt", content_type="text/plain")
         with self.assertRaises(HTTPException) as ctx:
-            main.analyze_audio(upload)
+            main.analyze_audio(upload, current_user=TEST_USER)
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("unsupported", ctx.exception.detail.lower())
 
@@ -108,7 +137,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
         upload = _make_upload_file(b"fake webm bytes")
         with patch.object(main, "_get_ffmpeg_binary", return_value=None):
             with self.assertRaises(HTTPException) as ctx:
-                main.analyze_audio(upload)
+                main.analyze_audio(upload, current_user=TEST_USER)
         self.assertEqual(ctx.exception.status_code, 500)
         self.assertIn("ffmpeg", ctx.exception.detail.lower())
 
@@ -126,7 +155,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             side_effect=fail_ffmpeg,
         ):
             with self.assertRaises(HTTPException) as ctx:
-                main.analyze_audio(upload)
+                main.analyze_audio(upload, current_user=TEST_USER)
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("decode", ctx.exception.detail.lower())
 
@@ -144,7 +173,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             side_effect=timeout_ffmpeg,
         ):
             with self.assertRaises(HTTPException) as ctx:
-                main.analyze_audio(upload)
+                main.analyze_audio(upload, current_user=TEST_USER)
         self.assertEqual(ctx.exception.status_code, 504)
         self.assertIn("timed out", ctx.exception.detail.lower())
 
@@ -152,7 +181,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
         oversized = b"x" * (main.MAX_UPLOAD_BYTES + 10)
         upload = _make_upload_file(oversized)
         with self.assertRaises(HTTPException) as ctx:
-            main.analyze_audio(upload)
+            main.analyze_audio(upload, current_user=TEST_USER)
         self.assertEqual(ctx.exception.status_code, 413)
         self.assertIn("too large", ctx.exception.detail.lower())
 
@@ -163,7 +192,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             main.subprocess, "run", side_effect=_make_fake_ffmpeg(185.0, 0.5)
         ):
             with self.assertRaises(HTTPException) as ctx:
-                main.analyze_audio(upload)
+                main.analyze_audio(upload, current_user=TEST_USER)
 
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("3-minute", ctx.exception.detail.lower())
@@ -182,7 +211,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             main.shutil, "which", return_value="ffmpeg"
         ), patch.object(main.subprocess, "run", side_effect=_make_fake_ffmpeg(2.0, 0.0)):
             with self.assertRaises(HTTPException) as ctx:
-                main.analyze_audio(upload)
+                main.analyze_audio(upload, current_user=TEST_USER)
 
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("silent", ctx.exception.detail.lower())
@@ -197,10 +226,24 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             main.subprocess, "run", side_effect=_make_fake_ffmpeg(2.0, 0.3)
         ), patch.object(main, "transcribe_audio", return_value=empty_transcript):
             with self.assertRaises(HTTPException) as ctx:
-                main.analyze_audio(upload)
+                main.analyze_audio(upload, current_user=TEST_USER)
 
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("no spoken words", ctx.exception.detail.lower())
+
+    def test_unexpected_transcription_error_raises_http_500(self):
+        upload = _make_upload_file(b"fake webm bytes")
+
+        with patch.object(main.shutil, "which", return_value="ffmpeg"), patch.object(
+            main.subprocess, "run", side_effect=_make_fake_ffmpeg(2.0, 0.3)
+        ), patch.object(
+            main, "transcribe_audio", side_effect=RuntimeError("model load error")
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                main.analyze_audio(upload, current_user=TEST_USER)
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertIn("speech analysis failed", ctx.exception.detail.lower())
 
     def test_analyze_success_converts_transcribes_analyzes_and_cleans_up(self):
         upload = _make_upload_file(b"valid webm bytes", filename="speech.webm", content_type="audio/webm")
@@ -243,7 +286,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             ), patch.object(
                 main, "transcribe_audio", return_value=fake_transcript
             ):
-                response = main.analyze_audio(upload)
+                response = main.analyze_audio(upload, current_user=TEST_USER)
 
             # Verify ffmpeg converted to 16 kHz mono WAV
             self.assertEqual(len(captured_cmds), 1)
@@ -264,9 +307,10 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             self.assertTrue(parsed["analysis"]["volume_consistency"]["available"])
             self.assertIn("score", parsed["analysis"]["clarity"])
 
-            # Verify attempt was saved in SQLite and no audio files exist
-            saved_rows = database.get_attempts(test_db_path)
+            # Verify attempt was saved in SQLite under TEST_USER and no audio files exist
+            saved_rows = database.get_attempts(user_id=TEST_USER["id"], db_path=test_db_path)
             self.assertEqual(len(saved_rows), 1)
+            self.assertEqual(saved_rows[0]["user_id"], TEST_USER["id"])
             self.assertEqual(saved_rows[0]["transcript"], "Hello um everyone this is clear")
             audio_files = [
                 p for p in Path(db_tmp).iterdir() if p.suffix in {".wav", ".webm"}

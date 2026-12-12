@@ -1,10 +1,37 @@
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  AudioLines,
+  BarChart3,
+  LogOut,
+  Menu,
+  Mic,
+  Moon,
+  Sparkles,
+  Sun,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
 import AnalysisReport from "./components/AnalysisReport";
+import AuthPage from "./components/AuthPage";
 import CoachChatPanel from "./components/CoachChatPanel";
 import HistoryPage from "./components/HistoryPage";
 import PracticeFeedbackCard from "./components/PracticeFeedbackCard";
 import PracticeModePanel from "./components/PracticeModePanel";
+import ProtectedRoute from "./components/ProtectedRoute";
 import SpeechRecorder from "./components/SpeechRecorder";
+import { Button } from "./components/ui/button";
+import { Card } from "./components/ui/card";
+import { EmptyState } from "./components/ui/empty-state";
+import { Skeleton } from "./components/ui/skeleton";
+import { AuthProvider, useAuth } from "./context/AuthContext";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
@@ -98,11 +125,59 @@ const SAMPLE_REPORT = {
   },
 };
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState("record"); // "record" | "history"
-  const [status, setStatus] = useState("checking"); // "checking" | "connected" | "disconnected"
+function getInitialTheme() {
+  if (typeof window === "undefined") return "light";
+  const saved = window.localStorage.getItem("clearspeak-theme");
+  if (saved === "dark" || saved === "light") return saved;
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
+function ReportLoadingSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <Card className="flex items-center gap-4 p-5 lg:col-span-5">
+          <Skeleton className="h-28 w-28 shrink-0 rounded-full" />
+          <div className="flex-1 space-y-2">
+            <Skeleton className="h-5 w-20" />
+            <Skeleton className="h-3.5 w-full" />
+            <Skeleton className="h-3.5 w-4/5" />
+          </div>
+        </Card>
+        <Card className="space-y-3 p-5 lg:col-span-3">
+          <Skeleton className="h-4 w-24" />
+          <Skeleton className="h-9 w-28" />
+          <Skeleton className="h-3 w-32" />
+        </Card>
+        <Card className="space-y-3 p-5 lg:col-span-4">
+          <Skeleton className="h-4 w-28" />
+          <Skeleton className="h-9 w-24" />
+          <Skeleton className="h-3 w-36" />
+        </Card>
+      </div>
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <Skeleton className="h-72 w-full rounded-2xl lg:col-span-7" />
+        <Skeleton className="h-72 w-full rounded-2xl lg:col-span-5" />
+      </div>
+      <Skeleton className="h-40 w-full rounded-2xl" />
+    </div>
+  );
+}
+
+function DashboardShell({ isDark, onToggleTheme }) {
+  const { user, logout, authFetch } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const activeTab = location.pathname === "/history" ? "history" : "record";
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  const [status, setStatus] = useState("checking");
   const [errorMessage, setErrorMessage] = useState("");
   const [analysisResult, setAnalysisResult] = useState(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
 
   // Practice mode state
   const [practiceMode, setPracticeMode] = useState("free");
@@ -165,7 +240,7 @@ export default function App() {
       setPracticeFeedback(null);
 
       try {
-        const response = await fetch(`${API_BASE_URL}/practice/evaluate`, {
+        const response = await authFetch("/practice/evaluate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -196,7 +271,7 @@ export default function App() {
         setPracticeEvalLoading(false);
       }
     },
-    [practiceMode, practiceDuration, practiceTopic]
+    [authFetch, practiceMode, practiceDuration, practiceTopic]
   );
 
   const handleAnalysisComplete = (data) => {
@@ -226,199 +301,544 @@ export default function App() {
     setPracticeEvalError("");
   };
 
+  const handleLoadSampleReport = () => {
+    setAnalysisResult(SAMPLE_REPORT);
+    if (practiceMode !== "free" && practiceTopic?.topic) {
+      evaluatePracticeAnswer(SAMPLE_REPORT, practiceTopic);
+    }
+    return SAMPLE_REPORT;
+  };
+
   const recorderMaxSeconds =
     practiceMode === "free" ? 180 : practiceDuration * 60;
 
   const statusStyles = {
     checking: {
-      badge: "bg-amber-100 text-amber-800 border-amber-200",
+      badge:
+        "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60",
       dot: "bg-amber-500 animate-pulse",
       label: "Checking...",
     },
     connected: {
-      badge: "bg-emerald-100 text-emerald-800 border-emerald-200",
-      dot: "bg-emerald-500",
+      badge:
+        "bg-teal-50 text-teal-800 border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-800/60",
+      dot: "bg-teal-500",
       label: "Backend Connected",
     },
     disconnected: {
-      badge: "bg-rose-100 text-rose-800 border-rose-200",
+      badge:
+        "bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60",
       dot: "bg-rose-500",
-      label: "Backend Disconnected",
+      label: "Disconnected",
     },
   };
 
-  const current = statusStyles[status];
+  const currentStatus = statusStyles[status];
 
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 font-bold text-white">
-              CS
+  const navItems = [
+    {
+      id: "record",
+      path: "/",
+      label: "Practice Studio",
+      subtitle: "Record & AI Coach",
+      icon: Mic,
+    },
+    {
+      id: "history",
+      path: "/history",
+      label: "History & Goals",
+      subtitle: "Streaks & Progress",
+      icon: BarChart3,
+    },
+  ];
+
+  const selectTab = (path) => {
+    navigate(path);
+    setSidebarOpen(false);
+  };
+
+  const renderSidebarContent = () => (
+    <div className="flex h-full flex-col justify-between p-4">
+      <div className="space-y-6">
+        {/* Brand */}
+        <div className="flex items-center justify-between px-1">
+          <div className="flex items-center gap-3">
+            <div className="bg-brand-gradient flex h-10 w-10 items-center justify-center rounded-xl text-white shadow-md shadow-indigo-600/25">
+              <AudioLines className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-base font-semibold leading-tight sm:text-lg">
+              <h1 className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white">
                 ClearSpeak AI
               </h1>
-              <p className="text-xs text-slate-500">
-                Speech Feedback &amp; Clarity Coach
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Voice Clarity Studio
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Navigation Tabs */}
-            <nav className="flex rounded-lg bg-slate-100 p-1 text-xs font-medium">
-              <button
-                type="button"
-                onClick={() => setActiveTab("record")}
-                className={`cursor-pointer rounded-md px-3 py-1.5 transition ${
-                  activeTab === "record"
-                    ? "bg-white text-slate-900 shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                Record
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("history")}
-                className={`cursor-pointer rounded-md px-3 py-1.5 transition ${
-                  activeTab === "history"
-                    ? "bg-white text-slate-900 shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                History
-              </button>
-            </nav>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 lg:hidden dark:text-slate-400 dark:hover:bg-slate-800"
+            aria-label="Close sidebar"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
 
-            <span
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${current.badge}`}
+        {/* Navigation */}
+        <nav className="space-y-1.5">
+          <p className="px-2 text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+            Workspace
+          </p>
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectTab(item.path)}
+                className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all duration-200 ${
+                  active
+                    ? "bg-gradient-to-r from-indigo-600 to-teal-500 text-white shadow-md shadow-indigo-600/20"
+                    : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800/80"
+                }`}
+              >
+                <Icon
+                  className={`h-5 w-5 shrink-0 transition-transform duration-200 group-hover:scale-105 ${
+                    active
+                      ? "text-white"
+                      : "text-slate-400 group-hover:text-indigo-600 dark:text-slate-500 dark:group-hover:text-teal-400"
+                  }`}
+                />
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold leading-tight">
+                    {item.label}
+                  </p>
+                  <p
+                    className={`text-[11px] ${
+                      active
+                        ? "text-indigo-100"
+                        : "text-slate-500 dark:text-slate-400"
+                    }`}
+                  >
+                    {item.subtitle}
+                  </p>
+                </div>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Active Session Pill */}
+        <div className="rounded-2xl border border-slate-200/80 bg-slate-50/90 p-3.5 dark:border-slate-800 dark:bg-slate-800/45">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+            Active Session
+          </p>
+          <p className="mt-1 text-xs font-bold capitalize text-slate-800 dark:text-slate-200">
+            {practiceMode.replace("_", "-")} Mode
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            Max timer:{" "}
+            {practiceMode === "free" ? "3:00" : `${practiceDuration}:00`}
+          </p>
+        </div>
+      </div>
+
+      {/* Bottom Controls: Account, Theme Toggle & Backend Status */}
+      <div className="space-y-3 border-t border-slate-200/80 pt-4 dark:border-slate-800">
+        {user && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-800/50">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                {user.name}
+              </p>
+              <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                {user.email}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => logout("")}
+              title="Log out"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-rose-50 hover:text-rose-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-rose-950/60 dark:hover:text-rose-300"
             >
-              <span className={`h-2 w-2 rounded-full ${current.dot}`} />
-              {current.label}
+              <LogOut className="h-3 w-3" />
+              <span>Log out</span>
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          className="flex w-full items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50/90 px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700/80"
+        >
+          <span className="flex items-center gap-2">
+            {isDark ? (
+              <Sun className="h-4 w-4 text-amber-400" />
+            ) : (
+              <Moon className="h-4 w-4 text-indigo-600" />
+            )}
+            <span>{isDark ? "Light Mode" : "Dark Mode"}</span>
+          </span>
+          <span className="rounded-md bg-white px-1.5 py-0.5 text-[10px] text-slate-500 shadow-2xs dark:bg-slate-900 dark:text-slate-400">
+            {isDark ? "Dark" : "Light"}
+          </span>
+        </button>
+
+        <div
+          className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-medium ${currentStatus.badge}`}
+        >
+          <span className="inline-flex items-center gap-2">
+            <span className={`h-2 w-2 rounded-full ${currentStatus.dot}`} />
+            <span>{currentStatus.label}</span>
+          </span>
+
+          {status === "disconnected" && (
+            <button
+              type="button"
+              onClick={checkBackendHealth}
+              className="rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-slate-800 hover:bg-white dark:bg-slate-900/70 dark:text-slate-200"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="studio-mesh-bg min-h-screen bg-slate-50 text-slate-900 transition-colors duration-300 dark:bg-[#070b14] dark:text-slate-100">
+      {/* Desktop Fixed Sidebar */}
+      <aside className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-slate-200/85 lg:bg-white/90 lg:backdrop-blur-md dark:lg:border-slate-800/90 dark:lg:bg-slate-900/85">
+        {renderSidebarContent()}
+      </aside>
+
+      {/* Mobile Slide-Over Sidebar Drawer */}
+      <AnimatePresence>
+        {sidebarOpen && (
+          <div className="fixed inset-0 z-50 flex lg:hidden">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
+              onClick={() => setSidebarOpen(false)}
+            />
+            <motion.aside
+              initial={{ x: -280 }}
+              animate={{ x: 0 }}
+              exit={{ x: -280 }}
+              transition={{ type: "spring", stiffness: 320, damping: 32 }}
+              className="relative z-10 flex w-72 max-w-[85vw] flex-col border-r border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+            >
+              {renderSidebarContent()}
+            </motion.aside>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Main Content Area */}
+      <div className="flex min-h-screen flex-col lg:pl-64">
+        {/* Mobile Top Bar */}
+        <header className="sticky top-0 z-20 flex items-center justify-between border-b border-slate-200/85 bg-white/90 px-4 py-3 backdrop-blur-md lg:hidden dark:border-slate-800/90 dark:bg-slate-900/85">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              className="rounded-xl border border-slate-200 p-1.5 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              aria-label="Open menu"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+
+            <div className="flex items-center gap-2">
+              <div className="bg-brand-gradient flex h-7 w-7 items-center justify-center rounded-lg text-white">
+                <AudioLines className="h-4 w-4" />
+              </div>
+              <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                ClearSpeak AI
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${currentStatus.badge}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${currentStatus.dot}`} />
+              <span className="hidden sm:inline">{currentStatus.label}</span>
             </span>
 
-            {status === "disconnected" && (
-              <button
-                type="button"
-                onClick={checkBackendHealth}
-                className="cursor-pointer rounded-full border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Retry
-              </button>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="rounded-xl border border-slate-200 bg-slate-50 p-1.5 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              aria-label="Toggle dark mode"
+            >
+              {isDark ? (
+                <Sun className="h-4 w-4 text-amber-400" />
+              ) : (
+                <Moon className="h-4 w-4 text-indigo-600" />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Dashboard Top Bar (Desktop) */}
+        <div className="hidden border-b border-slate-200/80 bg-white/75 px-8 py-4 backdrop-blur-md lg:flex lg:items-center lg:justify-between dark:border-slate-800/80 dark:bg-slate-900/55">
+          <div>
+            <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
+              {activeTab === "record" ? "Practice Studio" : "History & Goals"}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {activeTab === "record"
+                ? "Record speech, see real-time waveform metrics, and coach with Gemini."
+                : "Track daily streaks, speaking goals, badges, and long-term trends."}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {user && (
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                Signed in as <strong>{user.name}</strong>
+              </span>
             )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onToggleTheme}
+              className="gap-1.5 rounded-full px-3"
+            >
+              {isDark ? (
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+              ) : (
+                <Moon className="h-3.5 w-3.5 text-indigo-600" />
+              )}
+              <span>{isDark ? "Light" : "Dark"}</span>
+            </Button>
           </div>
         </div>
-      </header>
 
-      <main className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-6 sm:py-10">
-        {status === "disconnected" && (
-          <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-700 sm:text-sm">
-            <p className="font-medium">
-              Backend is offline ({errorMessage}).
-            </p>
-            <p className="mt-1 text-rose-600">
-              Start it inside{" "}
-              <code className="rounded bg-rose-100 px-1">backend</code> with{" "}
-              <code className="rounded bg-rose-100 px-1.5 py-0.5">
-                .\.venv\Scripts\python.exe main.py
-              </code>{" "}
-              and click Retry.
-            </p>
-          </div>
-        )}
-
-        {activeTab === "record" ? (
-          <>
-            <PracticeModePanel
-              apiBaseUrl={API_BASE_URL}
-              backendConnected={status === "connected"}
-              mode={practiceMode}
-              durationMinutes={practiceDuration}
-              topicData={practiceTopic}
-              onModeChange={handleModeChange}
-              onDurationChange={handleDurationChange}
-              onTopicGenerated={(topic) => {
-                setPracticeTopic(topic);
-                setPracticeFeedback(null);
-                setPracticeEvalError("");
-              }}
-            />
-
-            <SpeechRecorder
-              apiBaseUrl={API_BASE_URL}
-              backendConnected={status === "connected"}
-              maxSeconds={recorderMaxSeconds}
-              onAnalysisComplete={handleAnalysisComplete}
-              onResetReport={handleResetReport}
-            />
-
-            {analysisResult?.is_sample && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
-                <span>
-                  Showing a <strong>Sample Demo Report</strong> (not saved to
-                  History) so you can preview the charts and test the AI Coach.
-                </span>
-                <button
-                  type="button"
-                  onClick={handleResetReport}
-                  className="cursor-pointer font-semibold underline hover:text-amber-950"
-                >
-                  Dismiss sample
-                </button>
+        {/* Main Content */}
+        <main className="mx-auto w-full max-w-5xl flex-1 space-y-6 px-4 py-6 pb-24 sm:px-6 lg:px-8 lg:py-8 lg:pb-12">
+          {status === "disconnected" && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50/90 p-4 text-xs text-rose-700 sm:text-sm dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+              <div>
+                <p className="font-semibold">
+                  Backend is offline ({errorMessage}).
+                </p>
+                <p className="mt-1 opacity-90">
+                  Start it inside{" "}
+                  <code className="rounded bg-rose-100 px-1 dark:bg-rose-900/60">
+                    backend
+                  </code>{" "}
+                  with{" "}
+                  <code className="rounded bg-rose-100 px-1.5 py-0.5 dark:bg-rose-900/60">
+                    .\.venv\Scripts\python.exe main.py
+                  </code>{" "}
+                  and click Retry.
+                </p>
               </div>
-            )}
+              <Button variant="destructive" size="sm" onClick={checkBackendHealth}>
+                Retry Connection
+              </Button>
+            </div>
+          )}
 
-            {analysisResult && practiceMode !== "free" && practiceTopic?.topic && (
-              <PracticeFeedbackCard
-                topic={practiceTopic.topic}
-                originalTranscript={analysisResult.transcript?.text || ""}
-                feedback={practiceFeedback}
-                isLoading={practiceEvalLoading}
-                error={practiceEvalError}
-                onRetry={() =>
-                  evaluatePracticeAnswer(analysisResult, practiceTopic)
-                }
-              />
-            )}
+          <AnimatePresence mode="wait">
+            {activeTab === "record" ? (
+              <motion.div
+                key="studio-tab"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.25 }}
+                className="space-y-6"
+              >
+                <PracticeModePanel
+                  apiBaseUrl={API_BASE_URL}
+                  backendConnected={status === "connected"}
+                  mode={practiceMode}
+                  durationMinutes={practiceDuration}
+                  topicData={practiceTopic}
+                  onModeChange={handleModeChange}
+                  onDurationChange={handleDurationChange}
+                  onTopicGenerated={(topic) => {
+                    setPracticeTopic(topic);
+                    setPracticeFeedback(null);
+                    setPracticeEvalError("");
+                  }}
+                />
 
-            {analysisResult && (
-              <AnalysisReport
-                result={analysisResult}
-                practiceFeedback={practiceFeedback}
-              />
-            )}
+                {/* Centerpiece Recording Studio */}
+                <SpeechRecorder
+                  apiBaseUrl={API_BASE_URL}
+                  backendConnected={status === "connected"}
+                  maxSeconds={recorderMaxSeconds}
+                  onAnalysisComplete={handleAnalysisComplete}
+                  onResetReport={handleResetReport}
+                  onAnalyzingChange={setIsAnalyzing}
+                />
 
-            <CoachChatPanel
-              key={
-                analysisResult && !analysisResult.is_sample
-                  ? analysisResult.attempt_id ||
-                    analysisResult.created_at ||
-                    "report"
-                  : "default-coach"
-              }
-              apiBaseUrl={API_BASE_URL}
-              backendConnected={status === "connected"}
-              result={analysisResult}
-              onLoadSampleReport={() => {
-                setAnalysisResult(SAMPLE_REPORT);
-                if (practiceMode !== "free" && practiceTopic?.topic) {
-                  evaluatePracticeAnswer(SAMPLE_REPORT, practiceTopic);
-                }
-                return SAMPLE_REPORT;
-              }}
-            />
-          </>
-        ) : (
-          <HistoryPage
-            apiBaseUrl={API_BASE_URL}
-            backendConnected={status === "connected"}
-          />
-        )}
-      </main>
+                {analysisResult?.is_sample && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300">
+                    <span>
+                      Showing a <strong>Sample Demo Report</strong> (not saved to
+                      History) so you can preview the animated clarity gauge,
+                      charts, and AI Coach.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleResetReport}
+                      className="font-semibold underline hover:opacity-80"
+                    >
+                      Dismiss sample
+                    </button>
+                  </div>
+                )}
+
+                {isAnalyzing && !analysisResult && <ReportLoadingSkeleton />}
+
+                {!isAnalyzing && !analysisResult && (
+                  <EmptyState
+                    icon={Sparkles}
+                    title="Your speech clarity report appears here"
+                    description="Record or upload a short clip above to unlock your animated clarity gauge, pace metrics, highlighted filler words, and PDF export — or preview a demo right now."
+                    action={
+                      <Button variant="outline" onClick={handleLoadSampleReport}>
+                        <Sparkles className="h-4 w-4 text-indigo-600 dark:text-teal-400" />
+                        <span>Preview Sample Report</span>
+                      </Button>
+                    }
+                  />
+                )}
+
+                {analysisResult &&
+                  practiceMode !== "free" &&
+                  practiceTopic?.topic && (
+                    <PracticeFeedbackCard
+                      topic={practiceTopic.topic}
+                      originalTranscript={analysisResult.transcript?.text || ""}
+                      feedback={practiceFeedback}
+                      isLoading={practiceEvalLoading}
+                      error={practiceEvalError}
+                      onRetry={() =>
+                        evaluatePracticeAnswer(analysisResult, practiceTopic)
+                      }
+                    />
+                  )}
+
+                {analysisResult && (
+                  <AnalysisReport
+                    result={analysisResult}
+                    practiceFeedback={practiceFeedback}
+                    isDark={isDark}
+                  />
+                )}
+
+                <CoachChatPanel
+                  key={
+                    analysisResult && !analysisResult.is_sample
+                      ? analysisResult.attempt_id ||
+                        analysisResult.created_at ||
+                        "report"
+                      : "default-coach"
+                  }
+                  apiBaseUrl={API_BASE_URL}
+                  backendConnected={status === "connected"}
+                  result={analysisResult}
+                  onLoadSampleReport={handleLoadSampleReport}
+                />
+              </motion.div>
+            ) : (
+              <motion.div
+                key="history-tab"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.25 }}
+              >
+                <HistoryPage
+                  apiBaseUrl={API_BASE_URL}
+                  backendConnected={status === "connected"}
+                  isDark={isDark}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </main>
+
+        {/* Mobile Bottom Tab Navigation */}
+        <nav className="fixed inset-x-0 bottom-0 z-20 flex border-t border-slate-200/85 bg-white/95 backdrop-blur-md lg:hidden dark:border-slate-800 dark:bg-slate-900/95">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectTab(item.path)}
+                className={`flex flex-1 flex-col items-center justify-center gap-1 py-2.5 text-xs font-semibold transition ${
+                  active
+                    ? "text-indigo-600 dark:text-teal-400"
+                    : "text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <Icon className="h-5 w-5" />
+                <span>{item.id === "record" ? "Studio" : "History"}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
     </div>
+  );
+}
+
+export default function App() {
+  const [theme, setTheme] = useState(getInitialTheme);
+  const isDark = theme === "dark";
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", isDark);
+    window.localStorage.setItem("clearspeak-theme", theme);
+  }, [theme, isDark]);
+
+  const toggleTheme = () => {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  };
+
+  return (
+    <BrowserRouter>
+      <AuthProvider>
+        <Routes>
+          <Route
+            path="/login"
+            element={<AuthPage isDark={isDark} onToggleTheme={toggleTheme} />}
+          />
+          <Route
+            path="/"
+            element={
+              <ProtectedRoute>
+                <DashboardShell isDark={isDark} onToggleTheme={toggleTheme} />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/history"
+            element={
+              <ProtectedRoute>
+                <DashboardShell isDark={isDark} onToggleTheme={toggleTheme} />
+              </ProtectedRoute>
+            }
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </AuthProvider>
+    </BrowserRouter>
   );
 }

@@ -11,11 +11,19 @@ from typing import Any, Literal
 import librosa
 import numpy as np
 import soundfile as sf
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from analyzer import analyze_speech
+from auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    validate_email,
+    validate_password,
+    verify_password,
+)
 from coach import (
     CoachAPIError,
     CoachConfigError,
@@ -25,10 +33,13 @@ from coach import (
     generate_practice_topic,
 )
 from database import (
+    DuplicateEmailError,
     compute_progress_stats,
+    create_user,
     delete_attempt,
     get_attempts,
     get_goals,
+    get_user_by_email,
     init_db,
     save_attempt,
     save_goals,
@@ -87,6 +98,89 @@ def health_check() -> dict[str, str]:
         "service": "ClearSpeak AI Backend",
         "version": "0.1.0",
     }
+
+
+class SignupRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+@app.post("/auth/signup", status_code=201)
+def signup(payload: SignupRequest) -> dict[str, Any]:
+    """Register a new user with bcrypt-hashed password and return a 1-day JWT."""
+    cleaned_name = payload.name.strip()
+    if not cleaned_name:
+        raise HTTPException(status_code=400, detail="Name cannot be empty.")
+
+    cleaned_email = validate_email(payload.email)
+    validate_password(payload.password)
+    pw_hash = hash_password(payload.password)
+
+    try:
+        user = create_user(
+            name=cleaned_name,
+            email=cleaned_email,
+            password_hash=pw_hash,
+        )
+    except DuplicateEmailError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists.",
+        ) from exc
+
+    token = create_access_token(user_id=user["id"], email=user["email"])
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": user,
+    }
+
+
+@app.post("/auth/login")
+def login(payload: LoginRequest) -> dict[str, Any]:
+    """Verify email/password and return a 1-day JWT access token."""
+    cleaned_email = validate_email(payload.email)
+    user_record = get_user_by_email(cleaned_email)
+    if user_record is None:
+        raise HTTPException(
+            status_code=401,
+            detail="No account found with this email address.",
+        )
+
+    if not verify_password(payload.password, user_record["password_hash"]):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect password. Please check your password and try again.",
+        )
+
+    public_user = {
+        "id": user_record["id"],
+        "name": user_record["name"],
+        "email": user_record["email"],
+        "created_at": user_record["created_at"],
+    }
+    token = create_access_token(
+        user_id=public_user["id"], email=public_user["email"]
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": public_user,
+    }
+
+
+@app.get("/auth/me")
+def read_current_user(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return the authenticated user's profile."""
+    return {"user": current_user}
 
 
 def _get_ffmpeg_binary() -> str | None:
@@ -152,7 +246,9 @@ def _convert_to_16khz_wav(input_path: Path, output_wav_path: Path) -> None:
         )
 
 
-def _process_uploaded_audio(contents: bytes, filename: str | None) -> dict[str, Any]:
+def _process_uploaded_audio(
+    contents: bytes, filename: str | None, user_id: int
+) -> dict[str, Any]:
     """Save upload to temp dir, convert, validate, transcribe, and analyze."""
     raw_suffix = Path(filename or "recording.webm").suffix.lower()
     suffix = raw_suffix if raw_suffix in ALLOWED_AUDIO_EXTENSIONS else ".webm"
@@ -190,45 +286,54 @@ def _process_uploaded_audio(contents: bytes, filename: str | None) -> dict[str, 
                 ),
             )
 
-        y, sr = librosa.load(str(wav_path), sr=TARGET_SAMPLE_RATE, mono=True)
-        if len(y) == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Audio recording contains no playable samples.",
-            )
+        try:
+            y, sr = librosa.load(str(wav_path), sr=TARGET_SAMPLE_RATE, mono=True)
+            if len(y) == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Audio recording contains no playable samples.",
+                )
 
-        peak = float(np.max(np.abs(y)))
-        rms = float(np.sqrt(np.mean(np.square(y))))
-        if peak < SILENCE_PEAK_THRESHOLD or rms < SILENCE_RMS_THRESHOLD:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "No speech detected — the recording appears to be silent. "
-                    "Please check your microphone and try again."
-                ),
-            )
+            peak = float(np.max(np.abs(y)))
+            rms = float(np.sqrt(np.mean(np.square(y))))
+            if peak < SILENCE_PEAK_THRESHOLD or rms < SILENCE_RMS_THRESHOLD:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "No speech detected — the recording appears to be silent. "
+                        "Please check your microphone and try again."
+                    ),
+                )
 
-        transcript = transcribe_audio(wav_path)
-        if not transcript.get("text", "").strip():
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "No spoken words were detected in the recording. "
-                    "Please speak clearly and try again."
-                ),
-            )
+            # Pass the already-decoded 16 kHz mono array so faster-whisper skips PyAV decoding
+            transcript = transcribe_audio(np.asarray(y, dtype=np.float32))
+            if not transcript.get("text", "").strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "No spoken words were detected in the recording. "
+                        "Please speak clearly and try again."
+                    ),
+                )
 
-        analysis = analyze_speech(transcript, audio_data=(y, sr))
-        if analysis["pace"]["word_count"] == 0:
+            analysis = analyze_speech(transcript, audio_data=(y, sr))
+            if analysis["pace"]["word_count"] == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "No spoken words were detected in the recording. "
+                        "Please speak clearly and try again."
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
             raise HTTPException(
-                status_code=400,
-                detail=(
-                    "No spoken words were detected in the recording. "
-                    "Please speak clearly and try again."
-                ),
-            )
+                status_code=500,
+                detail=f"Speech analysis failed: {exc}",
+            ) from exc
 
-        saved = save_attempt(transcript["text"], analysis)
+        saved = save_attempt(transcript["text"], analysis, user_id=user_id)
 
         return {
             "attempt_id": saved["id"],
@@ -239,7 +344,10 @@ def _process_uploaded_audio(contents: bytes, filename: str | None) -> dict[str, 
 
 
 @app.post("/analyze")
-def analyze_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+def analyze_audio(
+    file: UploadFile = File(...),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
     """Accept browser-recorded audio (webm), convert to 16 kHz WAV, transcribe, and analyze."""
     content_type = (file.content_type or "").lower()
     if content_type.startswith(("text/", "image/")):
@@ -262,14 +370,17 @@ def analyze_audio(file: UploadFile = File(...)) -> dict[str, Any]:
             detail="Uploaded file is too large. Recordings must be 3 minutes or shorter.",
         )
 
-    return _process_uploaded_audio(contents, file.filename)
+    return _process_uploaded_audio(contents, file.filename, user_id=current_user["id"])
 
 
 @app.get("/history")
-def list_history() -> dict[str, Any]:
-    """Return all saved speech analysis attempts, goals, streaks, and badges."""
-    attempts = get_attempts()
-    goals = get_goals()
+def list_history(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return the signed-in user's saved attempts, goals, streaks, and badges."""
+    user_id = current_user["id"]
+    attempts = get_attempts(user_id=user_id)
+    goals = get_goals(user_id=user_id)
     stats = compute_progress_stats(attempts, goals)
     return {"attempts": attempts, "goals": goals, "stats": stats}
 
@@ -283,14 +394,19 @@ class GoalsUpdateRequest(BaseModel):
 
 
 @app.get("/goals")
-def read_goals() -> dict[str, Any]:
-    """Return the user's saved practice goals."""
-    return {"goals": get_goals()}
+def read_goals(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return the signed-in user's saved practice goals."""
+    return {"goals": get_goals(user_id=current_user["id"])}
 
 
 @app.put("/goals")
-def update_goals(payload: GoalsUpdateRequest) -> dict[str, Any]:
-    """Update the user's practice goals in SQLite."""
+def update_goals(
+    payload: GoalsUpdateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Update the signed-in user's practice goals in SQLite."""
     if payload.target_wpm_min >= payload.target_wpm_max:
         raise HTTPException(
             status_code=400,
@@ -302,14 +418,18 @@ def update_goals(payload: GoalsUpdateRequest) -> dict[str, Any]:
         target_wpm_max=payload.target_wpm_max,
         max_fillers=payload.max_fillers,
         daily_goal_attempts=payload.daily_goal_attempts,
+        user_id=current_user["id"],
     )
     return {"goals": updated}
 
 
 @app.delete("/history/{attempt_id}")
-def remove_history_attempt(attempt_id: int) -> dict[str, Any]:
-    """Delete a saved speech analysis attempt by ID."""
-    deleted = delete_attempt(attempt_id)
+def remove_history_attempt(
+    attempt_id: int,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Delete a saved speech analysis attempt belonging to the signed-in user."""
+    deleted = delete_attempt(attempt_id, user_id=current_user["id"])
     if not deleted:
         raise HTTPException(
             status_code=404,
@@ -351,7 +471,10 @@ def _run_coach_call(fn, *args, **kwargs) -> Any:
 
 
 @app.post("/chat")
-def chat_with_coach(payload: ChatRequest) -> dict[str, str]:
+def chat_with_coach(
+    payload: ChatRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
     """Answer a user's question about their current speech report via Gemini."""
     question = payload.question.strip()
     if not question:

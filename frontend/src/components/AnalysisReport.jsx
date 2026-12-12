@@ -1,4 +1,14 @@
+import { animate, motion } from "framer-motion";
 import { jsPDF } from "jspdf";
+import {
+  Activity,
+  Download,
+  FileText,
+  Gauge,
+  Lightbulb,
+  MessageSquareWarning,
+} from "lucide-react";
+import { useEffect, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -9,43 +19,119 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { Card } from "./ui/card";
 
 function getPaceBadge(status) {
   switch (status) {
     case "optimal":
-      return {
-        label: "On Target (130-160)",
-        classes: "bg-emerald-100 text-emerald-800",
-      };
+      return { label: "On Target (130-160)", variant: "success" };
     case "too_slow":
-      return {
-        label: "Too Slow (< 130)",
-        classes: "bg-amber-100 text-amber-800",
-      };
+      return { label: "Too Slow (< 130)", variant: "warning" };
     case "too_fast":
-      return {
-        label: "Too Fast (> 160)",
-        classes: "bg-rose-100 text-rose-800",
-      };
+      return { label: "Too Fast (> 160)", variant: "danger" };
     default:
-      return {
-        label: "No Speech",
-        classes: "bg-slate-100 text-slate-700",
-      };
+      return { label: "No Speech", variant: "default" };
   }
 }
 
-function getClarityBadge(rating) {
+function getClarityVariant(rating) {
   switch (rating) {
     case "Excellent":
-      return "bg-emerald-100 text-emerald-800";
+      return "teal";
     case "Good":
-      return "bg-indigo-100 text-indigo-800";
+      return "indigo";
     case "Fair":
-      return "bg-amber-100 text-amber-800";
+      return "warning";
     default:
-      return "bg-rose-100 text-rose-800";
+      return "danger";
   }
+}
+
+function CircularClarityGauge({ score, rating }) {
+  const radius = 52;
+  const circumference = 2 * Math.PI * radius;
+  const clamped = Math.max(0, Math.min(100, Number(score) || 0));
+  const [displayScore, setDisplayScore] = useState(0);
+
+  useEffect(() => {
+    const controls = animate(0, clamped, {
+      duration: 1.05,
+      ease: [0.16, 1, 0.3, 1],
+      onUpdate: (latest) => setDisplayScore(Math.round(latest * 10) / 10),
+    });
+    return () => controls.stop();
+  }, [clamped]);
+
+  const targetOffset = circumference - (clamped / 100) * circumference;
+  const gradId = "clarityGaugeGradient";
+
+  return (
+    <div className="flex items-center gap-5">
+      <div className="relative h-32 w-32 shrink-0">
+        {/* Soft glowing aura behind gauge */}
+        <div
+          aria-hidden="true"
+          className="absolute inset-3 rounded-full bg-gradient-to-tr from-indigo-500/15 to-teal-400/20 blur-md"
+        />
+
+        <svg className="relative h-full w-full -rotate-90" viewBox="0 0 132 132">
+          <defs>
+            <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#4f46e5" />
+              <stop offset="55%" stopColor="#2563eb" />
+              <stop offset="100%" stopColor="#14b8a6" />
+            </linearGradient>
+          </defs>
+
+          <circle
+            cx="66"
+            cy="66"
+            r={radius}
+            fill="none"
+            strokeWidth="10"
+            className="stroke-slate-200/85 dark:stroke-slate-800"
+          />
+
+          <motion.circle
+            cx="66"
+            cy="66"
+            r={radius}
+            fill="none"
+            stroke={`url(#${gradId})`}
+            strokeWidth="10"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            initial={{ strokeDashoffset: circumference }}
+            animate={{ strokeDashoffset: targetOffset }}
+            transition={{ duration: 1.1, ease: [0.16, 1, 0.3, 1] }}
+          />
+        </svg>
+
+        <div className="absolute inset-0 flex flex-col items-center justify-center">
+          <span className="text-2xl font-extrabold tracking-tight text-slate-900 tabular-nums dark:text-white">
+            {Number.isInteger(clamped)
+              ? Math.round(displayScore)
+              : displayScore.toFixed(1)}
+          </span>
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            / 100
+          </span>
+        </div>
+      </div>
+
+      <div className="min-w-0 space-y-2">
+        <Badge variant={getClarityVariant(rating)} className="px-3 py-0.5">
+          {rating}
+        </Badge>
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          Weighted score combining pace, low fillers, pause control, and volume
+          steadiness.
+        </p>
+      </div>
+    </div>
+  );
 }
 
 function findMatchingFiller(word, fillerItems) {
@@ -60,7 +146,6 @@ function generateImprovementTips(analysis) {
   const tips = [];
   const { pace, fillers, pauses, volume_consistency: volume } = analysis;
 
-  // 1. Pace tip
   if (pace.status === "too_slow") {
     tips.push(
       `Speed up slightly: your pace was ${pace.wpm} WPM. Aim for 130-160 WPM by connecting ideas without trailing off between phrases.`
@@ -71,7 +156,6 @@ function generateImprovementTips(analysis) {
     );
   }
 
-  // 2. Filler tip
   if (fillers.total_count > 0) {
     const counts = {};
     fillers.items.forEach((item) => {
@@ -90,21 +174,22 @@ function generateImprovementTips(analysis) {
     }
   }
 
-  // 3. Pauses tip
   if (pauses.count > 0) {
     tips.push(
       `You had ${pauses.count} pause${pauses.count > 1 ? "s" : ""} longer than 1 second. Try outlining 3 quick bullet points before speaking so transitions stay smooth.`
     );
   }
 
-  // 4. Volume consistency tip
-  if (volume.available && volume.consistency_score !== null && volume.consistency_score < 75) {
+  if (
+    volume.available &&
+    volume.consistency_score !== null &&
+    volume.consistency_score < 75
+  ) {
     tips.push(
       `Keep a steady distance from your microphone and project evenly — your volume consistency was ${volume.consistency_score}%.`
     );
   }
 
-  // Fill remaining slots up to 3 simple, encouraging tips
   const fallbackTips = [
     `Great pacing (${pace.wpm} WPM)! Keep practicing in the 130-160 WPM sweet spot so your delivery feels natural and easy to follow.`,
     "Record a second 30-second take on the same topic and compare your clarity score to see quick progress.",
@@ -125,9 +210,9 @@ function ScoreTooltip({ active, payload }) {
   if (!active || !payload || !payload.length) return null;
   const item = payload[0].payload;
   return (
-    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-md">
-      <p className="font-semibold text-slate-900">{item.name}</p>
-      <p className="text-slate-600">
+    <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900">
+      <p className="font-bold text-slate-900 dark:text-white">{item.name}</p>
+      <p className="mt-0.5 text-slate-600 dark:text-slate-300">
         {item.percent}% ({item.earned} / {item.max} pts)
       </p>
     </div>
@@ -175,7 +260,6 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
     }
   };
 
-  // Title
   doc.setFont("helvetica", "bold");
   doc.setFontSize(18);
   doc.setTextColor(79, 70, 229);
@@ -191,7 +275,6 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
   doc.text(`Generated: ${reportDate}`, margin, y);
   y += 16;
 
-  // Summary Metrics
   addHeading("Summary Metrics");
   addParagraph(
     `Clarity Score: ${clarity.score} / 100 (${clarity.rating})  —  ` +
@@ -214,13 +297,11 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
     );
   }
 
-  // Improvement Tips
   addHeading("3 Simple Tips to Improve");
   tips.forEach((tip, idx) => {
     addParagraph(`${idx + 1}. ${tip}`);
   });
 
-  // Practice Mode Feedback (if active)
   if (practiceFeedback) {
     addHeading("Practice Mode Evaluation");
     addParagraph(`Topic: ${practiceFeedback.topic}`, true);
@@ -233,7 +314,6 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
     addParagraph(`Improved Version: ${practiceFeedback.improved_version}`);
   }
 
-  // Transcript
   addHeading("Transcript");
   addParagraph(transcript?.text || "No transcript available.");
 
@@ -241,13 +321,16 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
   doc.save(`ClearSpeak-Report-${dateSlug}.pdf`);
 }
 
-export default function AnalysisReport({ result, practiceFeedback = null }) {
+export default function AnalysisReport({
+  result,
+  practiceFeedback = null,
+  isDark = false,
+}) {
   if (!result || !result.analysis) return null;
 
   const { transcript, analysis } = result;
   const { pace, fillers, pauses, volume_consistency: volume, clarity } = analysis;
   const paceBadge = getPaceBadge(pace.status);
-  const clarityBadgeClass = getClarityBadge(clarity.rating);
   const breakdown = clarity.breakdown || {};
 
   const chartData = [
@@ -263,14 +346,14 @@ export default function AnalysisReport({ result, practiceFeedback = null }) {
       percent: Math.round(((breakdown.filler_points ?? 0) / 30) * 100),
       earned: breakdown.filler_points ?? 0,
       max: 30,
-      color: "#059669",
+      color: "#0d9488",
     },
     {
       name: "Pauses",
       percent: Math.round(((breakdown.pause_points ?? 0) / 20) * 100),
       earned: breakdown.pause_points ?? 0,
       max: 20,
-      color: "#0284c7",
+      color: "#0ea5e9",
     },
     ...(breakdown.volume_points !== null && breakdown.volume_points !== undefined
       ? [
@@ -279,7 +362,7 @@ export default function AnalysisReport({ result, practiceFeedback = null }) {
             percent: Math.round((breakdown.volume_points / 20) * 100),
             earned: breakdown.volume_points,
             max: 20,
-            color: "#7c3aed",
+            color: "#6366f1",
           },
         ]
       : []),
@@ -288,153 +371,183 @@ export default function AnalysisReport({ result, practiceFeedback = null }) {
   const allWords = (transcript?.segments || []).flatMap((seg) => seg.words || []);
   const tips = generateImprovementTips(analysis);
 
+  const axisColor = isDark ? "#94a3b8" : "#475569";
+  const gridColor = isDark ? "#1e293b" : "#e2e8f0";
+
   return (
-    <div className="space-y-6">
+    <motion.div
+      initial={{ opacity: 0, y: 14 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+      className="space-y-6"
+    >
       {/* Report Header & PDF Download */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-lg font-bold text-slate-900">
-          Speech Analysis Report
-        </h2>
-        <button
-          type="button"
+        <div>
+          <h2 className="text-lg font-extrabold tracking-tight text-slate-900 sm:text-xl dark:text-white">
+            Speech Analysis Report
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Instant breakdown of clarity, pace, fillers, and delivery steadiness.
+          </p>
+        </div>
+
+        <Button
+          variant="outline"
+          size="sm"
           onClick={() => exportReportPdf({ result, tips, practiceFeedback })}
-          className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-xs transition hover:bg-slate-50"
         >
-          Download PDF
-        </button>
+          <Download className="h-3.5 w-3.5 text-indigo-600 dark:text-teal-400" />
+          <span>Download PDF</span>
+        </Button>
       </div>
 
-      {/* Top KPI Cards */}
-      <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        {/* Pace Card */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Speaking Pace
-            </p>
-            <span
-              className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${paceBadge.classes}`}
-            >
-              {paceBadge.label}
-            </span>
+      {/* Top Bento KPI Row: Clarity Gauge + Pace + Fillers */}
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <Card className="p-5 transition-transform duration-200 hover:-translate-y-0.5 lg:col-span-5">
+          <div className="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            <Gauge className="h-3.5 w-3.5 text-indigo-600 dark:text-teal-400" />
+            Clarity Score
           </div>
-          <p className="mt-3 text-3xl font-bold text-slate-900">
-            {pace.wpm}{" "}
-            <span className="text-base font-medium text-slate-500">WPM</span>
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {pace.word_count} words in {pace.duration_seconds}s
-          </p>
-        </div>
+          <CircularClarityGauge score={clarity.score} rating={clarity.rating} />
+        </Card>
 
-        {/* Filler Count Card */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Filler Words
+        <Card className="flex flex-col justify-between p-5 transition-transform duration-200 hover:-translate-y-0.5 lg:col-span-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <Activity className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              Pace
+            </span>
+            <Badge variant={paceBadge.variant}>{paceBadge.label}</Badge>
+          </div>
+          <div className="mt-4">
+            <p className="text-3xl font-extrabold tracking-tight text-slate-900 tabular-nums dark:text-white">
+              {pace.wpm}{" "}
+              <span className="text-sm font-semibold text-slate-400">WPM</span>
             </p>
-            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {pace.word_count} words in {pace.duration_seconds}s
+            </p>
+          </div>
+        </Card>
+
+        <Card className="flex flex-col justify-between p-5 transition-transform duration-200 hover:-translate-y-0.5 lg:col-span-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <MessageSquareWarning className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              Fillers &amp; Pauses
+            </span>
+            <Badge variant="default">
               {fillers.definite_count} definite &middot; {fillers.possible_count}{" "}
               possible
-            </span>
+            </Badge>
           </div>
-          <p className="mt-3 text-3xl font-bold text-slate-900">
-            {fillers.total_count}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Tracked: um, uh, you know, basically, like*, actually*
-          </p>
-        </div>
-
-        {/* Clarity Score Card */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Clarity Score
+          <div className="mt-4">
+            <p className="text-3xl font-extrabold tracking-tight text-slate-900 tabular-nums dark:text-white">
+              {fillers.total_count}{" "}
+              <span className="text-sm font-semibold text-slate-400">
+                filler{fillers.total_count === 1 ? "" : "s"}
+              </span>
             </p>
-            <span
-              className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${clarityBadgeClass}`}
-            >
-              {clarity.rating}
-            </span>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {pauses.count} pause{pauses.count === 1 ? "" : "s"} &gt; 1s
+              {volume.available && volume.consistency_score !== null
+                ? ` · Volume ${volume.consistency_score}%`
+                : ""}
+            </p>
           </div>
-          <p className="mt-3 text-3xl font-bold text-slate-900">
-            {clarity.score}
-            <span className="text-base font-medium text-slate-500"> / 100</span>
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {pauses.count} pause{pauses.count === 1 ? "" : "s"} &gt; 1s
-            {volume.available && volume.consistency_score !== null
-              ? ` · Volume ${volume.consistency_score}%`
-              : ""}
-          </p>
-        </div>
+        </Card>
       </section>
 
-      {/* Recharts Breakdown Chart */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-        <div className="mb-4 flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900">
-              Speech Performance Breakdown
+      {/* Recharts Breakdown + 3 Simple Tips Split */}
+      <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <Card className="p-5 sm:p-6 lg:col-span-7">
+          <div className="mb-4">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Score Breakdown
             </h3>
-            <p className="text-xs text-slate-500">
-              Percentage score earned in each category of your Clarity Score.
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Percentage earned in each rubric pillar.
             </p>
           </div>
-        </div>
 
-        <div className="h-64 w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart
-              data={chartData}
-              margin={{ top: 8, right: 12, left: -16, bottom: 0 }}
-            >
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-              <XAxis
-                dataKey="name"
-                tick={{ fill: "#475569", fontSize: 12 }}
-                axisLine={{ stroke: "#cbd5e1" }}
-              />
-              <YAxis
-                domain={[0, 100]}
-                unit="%"
-                tick={{ fill: "#475569", fontSize: 12 }}
-                axisLine={{ stroke: "#cbd5e1" }}
-              />
-              <Tooltip content={<ScoreTooltip />} />
-              <Bar dataKey="percent" radius={[8, 8, 0, 0]} maxBarSize={56}>
-                {chartData.map((entry) => (
-                  <Cell key={entry.name} fill={entry.color} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+          <div className="h-60 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={chartData}
+                margin={{ top: 8, right: 12, left: -16, bottom: 0 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke={gridColor} />
+                <XAxis
+                  dataKey="name"
+                  tick={{ fill: axisColor, fontSize: 12 }}
+                  axisLine={{ stroke: gridColor }}
+                />
+                <YAxis
+                  domain={[0, 100]}
+                  unit="%"
+                  tick={{ fill: axisColor, fontSize: 12 }}
+                  axisLine={{ stroke: gridColor }}
+                />
+                <Tooltip content={<ScoreTooltip />} />
+                <Bar dataKey="percent" radius={[10, 10, 0, 0]} maxBarSize={52}>
+                  {chartData.map((entry) => (
+                    <Cell key={entry.name} fill={entry.color} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </Card>
+
+        <Card className="p-5 sm:p-6 lg:col-span-5">
+          <div className="mb-3 flex items-center gap-2">
+            <Lightbulb className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              3 Simple Tips to Improve
+            </h3>
+          </div>
+          <ol className="space-y-3">
+            {tips.map((tip, index) => (
+              <li
+                key={index}
+                className="flex items-start gap-3 rounded-xl border border-slate-200/70 bg-slate-50/80 p-3.5 text-xs leading-relaxed text-slate-700 sm:text-sm dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-200"
+              >
+                <span className="bg-brand-gradient flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white">
+                  {index + 1}
+                </span>
+                <p>{tip}</p>
+              </li>
+            ))}
+          </ol>
+        </Card>
       </section>
 
       {/* Transcript with Highlighted Fillers */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+      <Card className="p-5 sm:p-6">
         <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <h3 className="text-base font-semibold text-slate-900">
-            Transcript
-          </h3>
+          <div className="flex items-center gap-2">
+            <FileText className="h-4 w-4 text-indigo-600 dark:text-teal-400" />
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Transcript
+            </h3>
+          </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block h-3 w-3 rounded-xs border border-rose-300 bg-rose-100" />
-              <span className="text-slate-600">Filler</span>
+              <span className="inline-block h-3 w-3 rounded-xs border border-rose-300 bg-rose-100 dark:border-rose-700 dark:bg-rose-950" />
+              <span className="text-slate-600 dark:text-slate-400">Filler</span>
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block h-3 w-3 rounded-xs border border-amber-300 bg-amber-100" />
-              <span className="text-slate-600">
+              <span className="inline-block h-3 w-3 rounded-xs border border-amber-300 bg-amber-100 dark:border-amber-700 dark:bg-amber-950" />
+              <span className="text-slate-600 dark:text-slate-400">
                 Possible filler (like, actually)
               </span>
             </span>
           </div>
         </div>
 
-        <div className="rounded-xl bg-slate-50 p-4 text-sm leading-7 text-slate-800 sm:text-base sm:leading-8">
+        <div className="rounded-xl border border-slate-200/70 bg-slate-50/80 p-4 text-sm leading-7 text-slate-800 sm:text-base sm:leading-8 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-200">
           {allWords.length > 0 ? (
             allWords.map((wordObj, idx) => {
               const matchedFiller = findMatchingFiller(
@@ -448,8 +561,8 @@ export default function AnalysisReport({ result, practiceFeedback = null }) {
               }
 
               const badgeStyle = matchedFiller.possible_filler
-                ? "bg-amber-100 text-amber-900 border-b-2 border-amber-400"
-                : "bg-rose-100 text-rose-800 border-b-2 border-rose-400";
+                ? "bg-amber-100 text-amber-900 border-b-2 border-amber-400 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-500"
+                : "bg-rose-100 text-rose-800 border-b-2 border-rose-400 dark:bg-rose-950/70 dark:text-rose-200 dark:border-rose-500";
 
               return (
                 <span key={`${idx}-${wordObj.start}`}>
@@ -474,44 +587,20 @@ export default function AnalysisReport({ result, practiceFeedback = null }) {
         {fillers.items && fillers.items.length > 0 && (
           <div className="mt-4 flex flex-wrap gap-2">
             {fillers.items.map((item, idx) => (
-              <span
+              <Badge
                 key={`${item.word}-${item.timestamp}-${idx}`}
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                  item.possible_filler
-                    ? "border-amber-200 bg-amber-50 text-amber-800"
-                    : "border-rose-200 bg-rose-50 text-rose-800"
-                }`}
+                variant={item.possible_filler ? "warning" : "danger"}
               >
                 <span>
                   &ldquo;{item.word}&rdquo;
                   {item.possible_filler ? " (possible)" : ""}
                 </span>
                 <span className="opacity-75">@ {item.timestamp}s</span>
-              </span>
+              </Badge>
             ))}
           </div>
         )}
-      </section>
-
-      {/* 3 Simple Improvement Tips */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-        <h3 className="mb-3 text-base font-semibold text-slate-900">
-          3 Simple Tips to Improve
-        </h3>
-        <ol className="space-y-3">
-          {tips.map((tip, index) => (
-            <li
-              key={index}
-              className="flex items-start gap-3 rounded-xl bg-slate-50 p-3.5 text-sm text-slate-700"
-            >
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">
-                {index + 1}
-              </span>
-              <p className="leading-relaxed">{tip}</p>
-            </li>
-          ))}
-        </ol>
-      </section>
-    </div>
+      </Card>
+    </motion.div>
   );
 }

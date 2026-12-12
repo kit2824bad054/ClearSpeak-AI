@@ -91,32 +91,35 @@ class TestDatabaseAndHistory(unittest.TestCase):
     def test_history_endpoints_list_and_delete(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "api_history.db"
+            user = {"id": 1, "name": "Test", "email": "test@example.com"}
 
             with patch.object(database, "get_db_path", return_value=db_path):
                 saved = database.save_attempt(
                     "Practice run",
                     _sample_analysis(wpm=150.0, fillers=0, score=96.0),
+                    user_id=user["id"],
                 )
 
-                listed = main.list_history()
+                listed = main.list_history(current_user=user)
                 self.assertEqual(len(listed["attempts"]), 1)
                 self.assertEqual(listed["attempts"][0]["id"], saved["id"])
 
-                deleted = main.remove_history_attempt(saved["id"])
+                deleted = main.remove_history_attempt(saved["id"], current_user=user)
                 self.assertEqual(deleted, {"status": "deleted", "id": saved["id"]})
 
-                empty = main.list_history()
+                empty = main.list_history(current_user=user)
                 self.assertEqual(empty["attempts"], [])
 
                 with self.assertRaises(HTTPException) as ctx:
-                    main.remove_history_attempt(9999)
+                    main.remove_history_attempt(9999, current_user=user)
                 self.assertEqual(ctx.exception.status_code, 404)
 
     def test_goals_crud_and_validation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "goals.db"
+            user = {"id": 1, "name": "Test", "email": "test@example.com"}
             with patch.object(database, "get_db_path", return_value=db_path):
-                initial = main.read_goals()["goals"]
+                initial = main.read_goals(current_user=user)["goals"]
                 self.assertEqual(initial["target_clarity"], 80.0)
                 self.assertEqual(initial["daily_goal_attempts"], 1)
 
@@ -127,7 +130,8 @@ class TestDatabaseAndHistory(unittest.TestCase):
                         target_wpm_max=155,
                         max_fillers=2,
                         daily_goal_attempts=3,
-                    )
+                    ),
+                    current_user=user,
                 )["goals"]
                 self.assertEqual(updated["target_clarity"], 85.0)
                 self.assertEqual(updated["daily_goal_attempts"], 3)
@@ -137,7 +141,8 @@ class TestDatabaseAndHistory(unittest.TestCase):
                         main.GoalsUpdateRequest(
                             target_wpm_min=160,
                             target_wpm_max=140,
-                        )
+                        ),
+                        current_user=user,
                     )
                 self.assertEqual(ctx.exception.status_code, 400)
 
