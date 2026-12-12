@@ -106,7 +106,7 @@ class TestAnalyzeEndpoint(unittest.TestCase):
 
     def test_missing_ffmpeg_returns_clear_error(self):
         upload = _make_upload_file(b"fake webm bytes")
-        with patch.object(main.shutil, "which", return_value=None):
+        with patch.object(main, "_get_ffmpeg_binary", return_value=None):
             with self.assertRaises(HTTPException) as ctx:
                 main.analyze_audio(upload)
         self.assertEqual(ctx.exception.status_code, 500)
@@ -129,6 +129,32 @@ class TestAnalyzeEndpoint(unittest.TestCase):
                 main.analyze_audio(upload)
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("decode", ctx.exception.detail.lower())
+
+    def test_ffmpeg_timeout_returns_504(self):
+        upload = _make_upload_file(b"slow webm bytes")
+
+        def timeout_ffmpeg(cmd, **kwargs):
+            if isinstance(cmd, list) and cmd and cmd[0] == "ffmpeg":
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+            return REAL_SUBPROCESS_RUN(cmd, **kwargs)
+
+        with patch.object(main.shutil, "which", return_value="ffmpeg"), patch.object(
+            main.subprocess,
+            "run",
+            side_effect=timeout_ffmpeg,
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                main.analyze_audio(upload)
+        self.assertEqual(ctx.exception.status_code, 504)
+        self.assertIn("timed out", ctx.exception.detail.lower())
+
+    def test_oversized_upload_returns_413(self):
+        oversized = b"x" * (main.MAX_UPLOAD_BYTES + 10)
+        upload = _make_upload_file(oversized)
+        with self.assertRaises(HTTPException) as ctx:
+            main.analyze_audio(upload)
+        self.assertEqual(ctx.exception.status_code, 413)
+        self.assertIn("too large", ctx.exception.detail.lower())
 
     def test_rejects_recording_longer_than_3_minutes(self):
         upload = _make_upload_file(b"fake webm bytes")

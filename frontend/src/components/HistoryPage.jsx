@@ -52,8 +52,21 @@ function TrendTooltip({ active, payload }) {
   );
 }
 
+const DEFAULT_GOALS = {
+  target_clarity: 80,
+  target_wpm_min: 130,
+  target_wpm_max: 160,
+  max_fillers: 3,
+  daily_goal_attempts: 1,
+};
+
 export default function HistoryPage({ apiBaseUrl, backendConnected }) {
   const [attempts, setAttempts] = useState([]);
+  const [goals, setGoals] = useState(DEFAULT_GOALS);
+  const [draftGoals, setDraftGoals] = useState(DEFAULT_GOALS);
+  const [editingGoals, setEditingGoals] = useState(false);
+  const [savingGoals, setSavingGoals] = useState(false);
+  const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [deletingId, setDeletingId] = useState(null);
@@ -63,16 +76,33 @@ export default function HistoryPage({ apiBaseUrl, backendConnected }) {
     setLoading(true);
     setError("");
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+
     try {
-      const response = await fetch(`${apiBaseUrl}/history`);
+      const response = await fetch(`${apiBaseUrl}/history`, {
+        signal: controller.signal,
+      });
       const data = await response.json().catch(() => null);
       if (!response.ok) {
         throw new Error(data?.detail || "Could not load history.");
       }
       setAttempts(data.attempts || []);
+      if (data.goals) {
+        setGoals(data.goals);
+        setDraftGoals(data.goals);
+      }
+      if (data.stats) {
+        setStats(data.stats);
+      }
     } catch (err) {
-      setError(err.message || "Failed to fetch history from the backend.");
+      setError(
+        err.name === "AbortError"
+          ? "Loading history timed out. The backend may still be waking up — click Refresh."
+          : err.message || "Failed to fetch history from the backend."
+      );
     } finally {
+      clearTimeout(timeoutId);
       setLoading(false);
     }
   }, [apiBaseUrl]);
@@ -93,11 +123,41 @@ export default function HistoryPage({ apiBaseUrl, backendConnected }) {
       if (!response.ok) {
         throw new Error(data?.detail || "Could not delete attempt.");
       }
-      setAttempts((prev) => prev.filter((item) => item.id !== attemptId));
+      await fetchHistory();
     } catch (err) {
       setError(err.message || "Failed to delete attempt.");
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleSaveGoals = async (event) => {
+    event.preventDefault();
+    setSavingGoals(true);
+    setError("");
+
+    try {
+      const response = await fetch(`${apiBaseUrl}/goals`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_clarity: Number(draftGoals.target_clarity),
+          target_wpm_min: Number(draftGoals.target_wpm_min),
+          target_wpm_max: Number(draftGoals.target_wpm_max),
+          max_fillers: Number(draftGoals.max_fillers),
+          daily_goal_attempts: Number(draftGoals.daily_goal_attempts),
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.detail || "Could not save goals.");
+      }
+      setEditingGoals(false);
+      await fetchHistory();
+    } catch (err) {
+      setError(err.message || "Failed to save goals.");
+    } finally {
+      setSavingGoals(false);
     }
   };
 
@@ -164,16 +224,303 @@ export default function HistoryPage({ apiBaseUrl, backendConnected }) {
         <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
           Loading saved attempts...
         </div>
-      ) : attempts.length === 0 ? (
-        <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center">
-          <p className="font-medium text-slate-800">No saved attempts yet</p>
-          <p className="mt-1 text-sm text-slate-500">
-            Record and analyze your first speech on the Record tab to start
-            tracking your progress.
-          </p>
-        </div>
       ) : (
         <>
+          {/* Streaks, Daily Goal & User Goals */}
+          <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* Daily Streak & Today's Progress */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-semibold text-slate-900">
+                  Daily Streak
+                </h3>
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                    stats?.daily_goal_met
+                      ? "bg-emerald-100 text-emerald-800"
+                      : "bg-slate-100 text-slate-700"
+                  }`}
+                >
+                  {stats?.daily_goal_met
+                    ? "Today's goal complete"
+                    : `${stats?.today_attempts ?? 0} / ${
+                        goals.daily_goal_attempts
+                      } today`}
+                </span>
+              </div>
+
+              <div className="mt-4 grid grid-cols-2 gap-3">
+                <div className="rounded-xl bg-indigo-50 p-3.5">
+                  <p className="text-xs font-medium text-indigo-700">
+                    Current Streak
+                  </p>
+                  <p className="mt-1 text-2xl font-bold text-indigo-950">
+                    {stats?.current_streak ?? 0}{" "}
+                    <span className="text-sm font-medium">
+                      {(stats?.current_streak ?? 0) === 1 ? "day" : "days"}
+                    </span>
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-slate-50 p-3.5">
+                  <p className="text-xs font-medium text-slate-600">
+                    Longest Streak
+                  </p>
+                  <p className="mt-1 text-2xl font-bold text-slate-900">
+                    {stats?.longest_streak ?? 0}{" "}
+                    <span className="text-sm font-medium">
+                      {(stats?.longest_streak ?? 0) === 1 ? "day" : "days"}
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-4">
+                <div className="mb-1 flex justify-between text-xs text-slate-500">
+                  <span>Daily Practice Progress</span>
+                  <span>
+                    {Math.min(
+                      100,
+                      Math.round(
+                        ((stats?.today_attempts ?? 0) /
+                          Math.max(goals.daily_goal_attempts, 1)) *
+                          100
+                      )
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full rounded-full bg-indigo-600 transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          ((stats?.today_attempts ?? 0) /
+                            Math.max(goals.daily_goal_attempts, 1)) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* User Goals Card */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-semibold text-slate-900">
+                  Your Speaking Goals
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftGoals(goals);
+                    setEditingGoals((prev) => !prev);
+                  }}
+                  className="cursor-pointer rounded-lg border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  {editingGoals ? "Cancel" : "Edit Goals"}
+                </button>
+              </div>
+
+              {!editingGoals ? (
+                <div className="mt-4 grid grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <p className="text-slate-500">Target Clarity</p>
+                    <p className="mt-1 text-base font-bold text-slate-900">
+                      {goals.target_clarity}+ / 100
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <p className="text-slate-500">Target Pace</p>
+                    <p className="mt-1 text-base font-bold text-slate-900">
+                      {goals.target_wpm_min}-{goals.target_wpm_max} WPM
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <p className="text-slate-500">Max Fillers</p>
+                    <p className="mt-1 text-base font-bold text-slate-900">
+                      &le; {goals.max_fillers} per session
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <p className="text-slate-500">Daily Goal</p>
+                    <p className="mt-1 text-base font-bold text-slate-900">
+                      {goals.daily_goal_attempts}{" "}
+                      {goals.daily_goal_attempts === 1 ? "session" : "sessions"}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleSaveGoals}
+                  className="mt-4 grid grid-cols-2 gap-3 text-xs"
+                >
+                  <label className="space-y-1">
+                    <span className="font-medium text-slate-600">
+                      Clarity (50-100)
+                    </span>
+                    <input
+                      type="number"
+                      min={50}
+                      max={100}
+                      value={draftGoals.target_clarity}
+                      onChange={(e) =>
+                        setDraftGoals({
+                          ...draftGoals,
+                          target_clarity: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium text-slate-600">
+                      Daily Sessions (1-20)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={draftGoals.daily_goal_attempts}
+                      onChange={(e) =>
+                        setDraftGoals({
+                          ...draftGoals,
+                          daily_goal_attempts: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium text-slate-600">
+                      Min WPM
+                    </span>
+                    <input
+                      type="number"
+                      min={60}
+                      max={200}
+                      value={draftGoals.target_wpm_min}
+                      onChange={(e) =>
+                        setDraftGoals({
+                          ...draftGoals,
+                          target_wpm_min: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium text-slate-600">
+                      Max WPM
+                    </span>
+                    <input
+                      type="number"
+                      min={80}
+                      max={240}
+                      value={draftGoals.target_wpm_max}
+                      onChange={(e) =>
+                        setDraftGoals({
+                          ...draftGoals,
+                          target_wpm_max: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <label className="col-span-2 space-y-1">
+                    <span className="font-medium text-slate-600">
+                      Max Fillers per Session
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50}
+                      value={draftGoals.max_fillers}
+                      onChange={(e) =>
+                        setDraftGoals({
+                          ...draftGoals,
+                          max_fillers: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                  <div className="col-span-2 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={savingGoals}
+                      className="cursor-pointer rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+                    >
+                      {savingGoals ? "Saving..." : "Save Goals"}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </section>
+
+          {/* Progress Badges */}
+          {stats?.badges && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-base font-semibold text-slate-900">
+                  Progress Badges
+                </h3>
+                <span className="text-xs font-medium text-slate-500">
+                  {stats.badges.filter((b) => b.unlocked).length} /{" "}
+                  {stats.badges.length} unlocked
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {stats.badges.map((badge) => (
+                  <div
+                    key={badge.id}
+                    className={`rounded-xl border p-3.5 ${
+                      badge.unlocked
+                        ? "border-emerald-200 bg-emerald-50/70"
+                        : "border-slate-200 bg-slate-50 opacity-70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-semibold text-slate-900">
+                        {badge.title}
+                      </p>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                          badge.unlocked
+                            ? "bg-emerald-600 text-white"
+                            : "bg-slate-200 text-slate-600"
+                        }`}
+                      >
+                        {badge.unlocked ? "Earned" : "Locked"}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-600">
+                      {badge.description}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {attempts.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center">
+              <p className="font-medium text-slate-800">
+                No saved attempts yet
+              </p>
+              <p className="mt-1 text-sm text-slate-500">
+                Record and analyze your first speech on the Record tab to start
+                tracking your progress.
+              </p>
+            </div>
+          ) : (
+            <>
           {/* Summary Stats */}
           <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -369,6 +716,8 @@ export default function HistoryPage({ apiBaseUrl, backendConnected }) {
               );
             })}
           </section>
+            </>
+          )}
         </>
       )}
     </div>

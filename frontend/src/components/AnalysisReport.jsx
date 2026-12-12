@@ -1,3 +1,4 @@
+import { jsPDF } from "jspdf";
 import {
   Bar,
   BarChart,
@@ -133,7 +134,114 @@ function ScoreTooltip({ active, payload }) {
   );
 }
 
-export default function AnalysisReport({ result }) {
+function exportReportPdf({ result, tips, practiceFeedback }) {
+  const { transcript, analysis } = result;
+  const { pace, fillers, pauses, volume_consistency: volume, clarity } = analysis;
+  const breakdown = clarity.breakdown || {};
+
+  const doc = new jsPDF({ unit: "pt", format: "a4" });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 44;
+  const maxWidth = pageWidth - margin * 2;
+  let y = 52;
+
+  const ensureSpace = (needed = 24) => {
+    if (y + needed > pageHeight - margin) {
+      doc.addPage();
+      y = margin;
+    }
+  };
+
+  const addHeading = (text) => {
+    ensureSpace(30);
+    y += 10;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(13);
+    doc.setTextColor(30, 41, 59);
+    doc.text(text, margin, y);
+    y += 18;
+  };
+
+  const addParagraph = (text, bold = false) => {
+    doc.setFont("helvetica", bold ? "bold" : "normal");
+    doc.setFontSize(10.5);
+    doc.setTextColor(51, 65, 85);
+    const lines = doc.splitTextToSize(String(text || ""), maxWidth);
+    for (const line of lines) {
+      ensureSpace(16);
+      doc.text(line, margin, y);
+      y += 15;
+    }
+  };
+
+  // Title
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(18);
+  doc.setTextColor(79, 70, 229);
+  doc.text("ClearSpeak AI — Speech Report", margin, y);
+  y += 18;
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9.5);
+  doc.setTextColor(100, 116, 139);
+  const reportDate = result.created_at
+    ? new Date(result.created_at).toLocaleString()
+    : new Date().toLocaleString();
+  doc.text(`Generated: ${reportDate}`, margin, y);
+  y += 16;
+
+  // Summary Metrics
+  addHeading("Summary Metrics");
+  addParagraph(
+    `Clarity Score: ${clarity.score} / 100 (${clarity.rating})  —  ` +
+      `Pace ${breakdown.pace_points ?? 0}/30, Fillers ${breakdown.filler_points ?? 0}/30, ` +
+      `Pauses ${breakdown.pause_points ?? 0}/20, Volume ${breakdown.volume_points ?? 0}/20`,
+    true
+  );
+  addParagraph(
+    `Speaking Pace: ${pace.wpm} WPM (${pace.word_count} words in ${pace.duration_seconds}s, target 130-160 WPM)`
+  );
+  addParagraph(
+    `Filler Words: ${fillers.total_count} total (${fillers.definite_count} definite, ${fillers.possible_count} possible)`
+  );
+  addParagraph(
+    `Long Pauses (> 1s): ${pauses.count} (${pauses.total_pause_duration}s total)`
+  );
+  if (volume?.available && volume.consistency_score !== null) {
+    addParagraph(
+      `Volume Consistency: ${volume.consistency_score}% (${volume.status})`
+    );
+  }
+
+  // Improvement Tips
+  addHeading("3 Simple Tips to Improve");
+  tips.forEach((tip, idx) => {
+    addParagraph(`${idx + 1}. ${tip}`);
+  });
+
+  // Practice Mode Feedback (if active)
+  if (practiceFeedback) {
+    addHeading("Practice Mode Evaluation");
+    addParagraph(`Topic: ${practiceFeedback.topic}`, true);
+    addParagraph(
+      `Relevance (${practiceFeedback.relevance_score}/10): ${practiceFeedback.relevance_feedback}`
+    );
+    addParagraph(
+      `Structure (${practiceFeedback.structure_score}/10): ${practiceFeedback.structure_feedback}`
+    );
+    addParagraph(`Improved Version: ${practiceFeedback.improved_version}`);
+  }
+
+  // Transcript
+  addHeading("Transcript");
+  addParagraph(transcript?.text || "No transcript available.");
+
+  const dateSlug = new Date().toISOString().slice(0, 10);
+  doc.save(`ClearSpeak-Report-${dateSlug}.pdf`);
+}
+
+export default function AnalysisReport({ result, practiceFeedback = null }) {
   if (!result || !result.analysis) return null;
 
   const { transcript, analysis } = result;
@@ -182,6 +290,20 @@ export default function AnalysisReport({ result }) {
 
   return (
     <div className="space-y-6">
+      {/* Report Header & PDF Download */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-lg font-bold text-slate-900">
+          Speech Analysis Report
+        </h2>
+        <button
+          type="button"
+          onClick={() => exportReportPdf({ result, tips, practiceFeedback })}
+          className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-xs transition hover:bg-slate-50"
+        >
+          Download PDF
+        </button>
+      </div>
+
       {/* Top KPI Cards */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         {/* Pace Card */}

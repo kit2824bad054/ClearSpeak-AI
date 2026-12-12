@@ -1,3 +1,4 @@
+from datetime import date
 import tempfile
 import unittest
 from pathlib import Path
@@ -110,6 +111,75 @@ class TestDatabaseAndHistory(unittest.TestCase):
                 with self.assertRaises(HTTPException) as ctx:
                     main.remove_history_attempt(9999)
                 self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_goals_crud_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "goals.db"
+            with patch.object(database, "get_db_path", return_value=db_path):
+                initial = main.read_goals()["goals"]
+                self.assertEqual(initial["target_clarity"], 80.0)
+                self.assertEqual(initial["daily_goal_attempts"], 1)
+
+                updated = main.update_goals(
+                    main.GoalsUpdateRequest(
+                        target_clarity=85.0,
+                        target_wpm_min=135,
+                        target_wpm_max=155,
+                        max_fillers=2,
+                        daily_goal_attempts=3,
+                    )
+                )["goals"]
+                self.assertEqual(updated["target_clarity"], 85.0)
+                self.assertEqual(updated["daily_goal_attempts"], 3)
+
+                with self.assertRaises(HTTPException) as ctx:
+                    main.update_goals(
+                        main.GoalsUpdateRequest(
+                            target_wpm_min=160,
+                            target_wpm_max=140,
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_streaks_and_badges_from_history(self):
+        goals = dict(database.DEFAULT_GOALS)
+        attempts = [
+            {
+                "created_at": "2026-12-12T09:00:00+00:00",
+                "wpm": 145.0,
+                "filler_count": 2,
+                "clarity_score": 85.0,
+            },
+            {
+                "created_at": "2026-12-11T18:00:00+00:00",
+                "wpm": 120.0,
+                "filler_count": 5,
+                "clarity_score": 72.0,
+            },
+            {
+                "created_at": "2026-12-10T10:00:00+00:00",
+                "wpm": 135.0,
+                "filler_count": 4,
+                "clarity_score": 76.0,
+            },
+        ]
+
+        stats = database.compute_progress_stats(
+            attempts, goals, today_date=date(2026, 12, 12)
+        )
+        self.assertEqual(stats["current_streak"], 3)
+        self.assertEqual(stats["longest_streak"], 3)
+        self.assertEqual(stats["today_attempts"], 1)
+        self.assertTrue(stats["daily_goal_met"])
+
+        unlocked = {b["id"] for b in stats["badges"] if b["unlocked"]}
+        self.assertIn("first_step", unlocked)
+        self.assertIn("steady_pace", unlocked)
+        self.assertIn("filler_fighter", unlocked)
+        self.assertIn("crystal_clear", unlocked)
+        self.assertIn("streak_3", unlocked)
+        self.assertNotIn("streak_7", unlocked)
+        self.assertNotIn("five_sessions", unlocked)
 
 
 if __name__ == "__main__":

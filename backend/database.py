@@ -9,11 +9,19 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "clearspeak.db"
+
+DEFAULT_GOALS = {
+    "target_clarity": 80.0,
+    "target_wpm_min": 130,
+    "target_wpm_max": 160,
+    "max_fillers": 3,
+    "daily_goal_attempts": 1,
+}
 
 
 def get_db_path() -> Path:
@@ -26,7 +34,7 @@ def get_db_path() -> Path:
 def _connect(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
     path = Path(db_path) if db_path is not None else get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -54,6 +62,19 @@ def init_db(db_path: str | Path | None = None) -> None:
                 clarity_rating TEXT NOT NULL,
                 transcript TEXT NOT NULL,
                 analysis_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS goals (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                target_clarity REAL NOT NULL,
+                target_wpm_min INTEGER NOT NULL,
+                target_wpm_max INTEGER NOT NULL,
+                max_fillers INTEGER NOT NULL,
+                daily_goal_attempts INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
             )
             """
         )
@@ -162,3 +183,173 @@ def delete_attempt(attempt_id: int, db_path: str | Path | None = None) -> bool:
         cursor = conn.execute("DELETE FROM attempts WHERE id = ?", (attempt_id,))
         conn.commit()
         return cursor.rowcount > 0
+
+
+def get_goals(db_path: str | Path | None = None) -> dict[str, Any]:
+    """Return user goals from SQLite, or defaults if not customized yet."""
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM goals WHERE id = 1").fetchone()
+    if row is None:
+        return dict(DEFAULT_GOALS)
+    return {
+        "target_clarity": float(row["target_clarity"]),
+        "target_wpm_min": int(row["target_wpm_min"]),
+        "target_wpm_max": int(row["target_wpm_max"]),
+        "max_fillers": int(row["max_fillers"]),
+        "daily_goal_attempts": int(row["daily_goal_attempts"]),
+    }
+
+
+def save_goals(
+    target_clarity: float,
+    target_wpm_min: int,
+    target_wpm_max: int,
+    max_fillers: int,
+    daily_goal_attempts: int,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Upsert the user's practice goals in SQLite."""
+    init_db(db_path)
+    updated_at = datetime.now(timezone.utc).isoformat()
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO goals (
+                id, target_clarity, target_wpm_min, target_wpm_max,
+                max_fillers, daily_goal_attempts, updated_at
+            )
+            VALUES (1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                target_clarity = excluded.target_clarity,
+                target_wpm_min = excluded.target_wpm_min,
+                target_wpm_max = excluded.target_wpm_max,
+                max_fillers = excluded.max_fillers,
+                daily_goal_attempts = excluded.daily_goal_attempts,
+                updated_at = excluded.updated_at
+            """,
+            (
+                float(target_clarity),
+                int(target_wpm_min),
+                int(target_wpm_max),
+                int(max_fillers),
+                int(daily_goal_attempts),
+                updated_at,
+            ),
+        )
+        conn.commit()
+    return get_goals(db_path)
+
+
+def _parse_attempt_date(iso_str: str) -> date | None:
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        return dt.date()
+    except ValueError:
+        return None
+
+
+def compute_progress_stats(
+    attempts: list[dict[str, Any]],
+    goals: dict[str, Any],
+    today_date: date | None = None,
+) -> dict[str, Any]:
+    """Compute daily streaks, today's goal progress, and unlocked badges."""
+    today = today_date or datetime.now(timezone.utc).date()
+
+    attempt_dates: list[date] = []
+    today_count = 0
+    for item in attempts:
+        d = _parse_attempt_date(str(item.get("created_at") or ""))
+        if d is not None:
+            attempt_dates.append(d)
+            if d == today:
+                today_count += 1
+
+    unique_days = sorted(set(attempt_dates))
+
+    # Longest consecutive streak across all saved history
+    longest_streak = 0
+    run = 0
+    prev_day: date | None = None
+    for d in unique_days:
+        if prev_day is not None and (d - prev_day).days == 1:
+            run += 1
+        else:
+            run = 1
+        longest_streak = max(longest_streak, run)
+        prev_day = d
+
+    # Current streak: consecutive days ending today (or yesterday if not practiced today yet)
+    day_set = set(unique_days)
+    current_streak = 0
+    cursor_day = today if today in day_set else today - timedelta(days=1)
+    while cursor_day in day_set:
+        current_streak += 1
+        cursor_day -= timedelta(days=1)
+
+    target_clarity = float(goals["target_clarity"])
+    wpm_min = int(goals["target_wpm_min"])
+    wpm_max = int(goals["target_wpm_max"])
+    max_fillers = int(goals["max_fillers"])
+    daily_goal = int(goals["daily_goal_attempts"])
+
+    total_attempts = len(attempts)
+    hit_pace_goal = any(wpm_min <= a["wpm"] <= wpm_max for a in attempts)
+    hit_filler_goal = any(a["filler_count"] <= max_fillers for a in attempts)
+    hit_clarity_goal = any(a["clarity_score"] >= target_clarity for a in attempts)
+
+    badges = [
+        {
+            "id": "first_step",
+            "title": "First Step",
+            "description": "Complete your first speech analysis.",
+            "unlocked": total_attempts >= 1,
+        },
+        {
+            "id": "steady_pace",
+            "title": "Steady Pace",
+            "description": f"Speak within your {wpm_min}-{wpm_max} WPM target.",
+            "unlocked": hit_pace_goal,
+        },
+        {
+            "id": "filler_fighter",
+            "title": "Filler Fighter",
+            "description": f"Finish a clip with {max_fillers} or fewer fillers.",
+            "unlocked": hit_filler_goal,
+        },
+        {
+            "id": "crystal_clear",
+            "title": "Crystal Clear",
+            "description": f"Reach a clarity score of {int(target_clarity)}+.",
+            "unlocked": hit_clarity_goal,
+        },
+        {
+            "id": "streak_3",
+            "title": "3-Day Streak",
+            "description": "Practice for 3 consecutive days.",
+            "unlocked": longest_streak >= 3,
+        },
+        {
+            "id": "streak_7",
+            "title": "7-Day Streak",
+            "description": "Practice for 7 consecutive days.",
+            "unlocked": longest_streak >= 7,
+        },
+        {
+            "id": "five_sessions",
+            "title": "Dedicated Speaker",
+            "description": "Complete 5 or more saved sessions.",
+            "unlocked": total_attempts >= 5,
+        },
+    ]
+
+    return {
+        "total_attempts": total_attempts,
+        "today_attempts": today_count,
+        "daily_goal_attempts": daily_goal,
+        "daily_goal_met": today_count >= daily_goal,
+        "current_streak": current_streak,
+        "longest_streak": longest_streak,
+        "badges": badges,
+    }
