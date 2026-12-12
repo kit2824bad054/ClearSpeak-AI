@@ -11,11 +11,12 @@ from typing import Any, Literal
 import librosa
 import numpy as np
 import soundfile as sf
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from analyzer import analyze_speech
+from analyzer import analyze_speech, compare_attempts, compare_script
+from drills import build_drills_payload
 from auth import (
     create_access_token,
     get_current_user,
@@ -30,21 +31,29 @@ from coach import (
     CoachRateLimitError,
     ask_speech_coach,
     evaluate_practice_answer,
+    generate_debate_argument,
     generate_practice_topic,
+    score_debate_rebuttal,
+    suggest_word_and_sentence_upgrades,
 )
 from database import (
     DuplicateEmailError,
+    award_session_xp,
     compute_progress_stats,
     create_user,
     delete_attempt,
+    get_attempt_by_id,
     get_attempts,
     get_goals,
     get_user_by_email,
+    get_user_gamification,
+    get_weekly_leaderboard,
     init_db,
     save_attempt,
     save_goals,
+    set_leaderboard_opt_in,
 )
-from transcriber import transcribe_audio
+from transcriber import SUPPORTED_LANGUAGES, transcribe_audio
 
 MAX_RECORDING_SECONDS = 180.0  # 3-minute limit
 TARGET_SAMPLE_RATE = 16000
@@ -247,7 +256,10 @@ def _convert_to_16khz_wav(input_path: Path, output_wav_path: Path) -> None:
 
 
 def _process_uploaded_audio(
-    contents: bytes, filename: str | None, user_id: int
+    contents: bytes,
+    filename: str | None,
+    user_id: int,
+    language: str = "en",
 ) -> dict[str, Any]:
     """Save upload to temp dir, convert, validate, transcribe, and analyze."""
     raw_suffix = Path(filename or "recording.webm").suffix.lower()
@@ -306,7 +318,9 @@ def _process_uploaded_audio(
                 )
 
             # Pass the already-decoded 16 kHz mono array so faster-whisper skips PyAV decoding
-            transcript = transcribe_audio(np.asarray(y, dtype=np.float32))
+            transcript = transcribe_audio(
+                np.asarray(y, dtype=np.float32), language=language
+            )
             if not transcript.get("text", "").strip():
                 raise HTTPException(
                     status_code=400,
@@ -333,22 +347,59 @@ def _process_uploaded_audio(
                 detail=f"Speech analysis failed: {exc}",
             ) from exc
 
+        goals = get_goals(user_id=user_id)
+        prev_attempts = get_attempts(user_id=user_id)
+        prev_stats = compute_progress_stats(prev_attempts, goals)
+        prev_unlocked = {
+            b["id"] for b in prev_stats["badges"] if b.get("unlocked")
+        }
+
         saved = save_attempt(transcript["text"], analysis, user_id=user_id)
+        updated_stats = compute_progress_stats([saved, *prev_attempts], goals)
+        newly_unlocked_badges = [
+            b
+            for b in updated_stats["badges"]
+            if b.get("unlocked") and b["id"] not in prev_unlocked
+        ]
+        xp_reward = award_session_xp(
+            user_id=user_id,
+            analysis=analysis,
+            previous_attempts=prev_attempts,
+            current_attempt=saved,
+        )
 
         return {
             "attempt_id": saved["id"],
             "created_at": saved["created_at"],
+            "language": language,
             "transcript": transcript,
             "analysis": analysis,
+            "newly_unlocked_badges": newly_unlocked_badges,
+            "xp_earned": xp_reward["xp_earned"],
+            "xp_reasons": xp_reward["xp_reasons"],
+            "xp_info": xp_reward["xp_info"],
+            "leveled_up": xp_reward["leveled_up"],
+            "previous_level": xp_reward["previous_level"],
+            "new_level": xp_reward["new_level"],
+            "newly_completed_challenges": xp_reward["newly_completed_challenges"],
         }
 
 
 @app.post("/analyze")
 def analyze_audio(
     file: UploadFile = File(...),
+    language: str = Form("en"),
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Accept browser-recorded audio (webm), convert to 16 kHz WAV, transcribe, and analyze."""
+    raw_lang = language if isinstance(language, str) else "en"
+    selected_language = raw_lang.strip().lower() or "en"
+    if selected_language not in SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported language. Choose English ('en'), Tamil ('ta'), or Hindi ('hi').",
+        )
+
     content_type = (file.content_type or "").lower()
     if content_type.startswith(("text/", "image/")):
         raise HTTPException(
@@ -370,19 +421,107 @@ def analyze_audio(
             detail="Uploaded file is too large. Recordings must be 3 minutes or shorter.",
         )
 
-    return _process_uploaded_audio(contents, file.filename, user_id=current_user["id"])
+    return _process_uploaded_audio(
+        contents,
+        file.filename,
+        user_id=current_user["id"],
+        language=selected_language,
+    )
+
+
+class ScriptDiffRequest(BaseModel):
+    script: str = Field(..., min_length=1, max_length=20000)
+    transcript: str = Field(..., min_length=1, max_length=20000)
+
+
+@app.post("/analyze/script-diff")
+def analyze_script_diff(
+    payload: ScriptDiffRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Compare a pasted script against spoken transcript for missed/added/changed words."""
+    if not payload.script.strip():
+        raise HTTPException(
+            status_code=400, detail="Please paste a reference script first."
+        )
+    if not payload.transcript.strip():
+        raise HTTPException(
+            status_code=400, detail="Spoken transcript is empty."
+        )
+    return compare_script(payload.script, payload.transcript)
+
+
+@app.get("/history/compare")
+def compare_history_attempts(
+    baseline_id: int,
+    current_id: int,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Compare two saved attempts side by side with improvement percentages."""
+    user_id = current_user["id"]
+    baseline = get_attempt_by_id(baseline_id, user_id=user_id)
+    current = get_attempt_by_id(current_id, user_id=user_id)
+    if baseline is None or current is None:
+        raise HTTPException(
+            status_code=404,
+            detail="One or both selected attempts were not found.",
+        )
+    return compare_attempts(baseline, current)
+
+
+@app.get("/drills")
+def get_drills(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return tongue twisters, breathing warm-ups, and weakest-area daily exercise."""
+    attempts = get_attempts(user_id=current_user["id"])
+    return build_drills_payload(attempts)
+
+
+class LeaderboardOptInRequest(BaseModel):
+    opt_in: bool
+
+
+@app.get("/gamification")
+def read_gamification(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return XP, level, daily challenges, streak flame, badges, and opt-in weekly leaderboard."""
+    return get_user_gamification(user_id=current_user["id"])
+
+
+@app.put("/gamification/leaderboard-opt-in")
+def update_leaderboard_opt_in(
+    payload: LeaderboardOptInRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Opt in or out of appearing (display name only) on the weekly XP leaderboard."""
+    opted_in = set_leaderboard_opt_in(
+        user_id=current_user["id"], opt_in=payload.opt_in
+    )
+    leaderboard = get_weekly_leaderboard(current_user_id=current_user["id"])
+    return {
+        "leaderboard_opt_in": opted_in,
+        "weekly_leaderboard": leaderboard,
+    }
 
 
 @app.get("/history")
 def list_history(
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Return the signed-in user's saved attempts, goals, streaks, and badges."""
+    """Return the signed-in user's saved attempts, goals, streaks, badges, and gamification."""
     user_id = current_user["id"]
     attempts = get_attempts(user_id=user_id)
     goals = get_goals(user_id=user_id)
     stats = compute_progress_stats(attempts, goals)
-    return {"attempts": attempts, "goals": goals, "stats": stats}
+    gamification = get_user_gamification(user_id=user_id)
+    return {
+        "attempts": attempts,
+        "goals": goals,
+        "stats": stats,
+        "gamification": gamification,
+    }
 
 
 class GoalsUpdateRequest(BaseModel):
@@ -450,6 +589,7 @@ class ChatReportContext(BaseModel):
     pauses: dict[str, Any]
     clarity: dict[str, Any]
     volume_consistency: dict[str, Any] | None = None
+    pitch_expressiveness: dict[str, Any] | None = None
 
 
 class ChatRequest(BaseModel):
@@ -490,6 +630,35 @@ def chat_with_coach(
         history=[msg.model_dump() for msg in payload.history],
     )
     return {"reply": reply}
+
+
+class CoachSuggestionsRequest(BaseModel):
+    transcript: str = Field(..., min_length=1, max_length=20000)
+    fillers: dict[str, Any] | None = None
+    clarity_score: float = 0.0
+    pace_wpm: float = 0.0
+
+
+@app.post("/chat/suggestions")
+def suggest_coach_upgrades(
+    payload: CoachSuggestionsRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Suggest stronger word replacements and rewrite one weak sentence without inventing facts."""
+    transcript = payload.transcript.strip()
+    if not transcript:
+        raise HTTPException(
+            status_code=400,
+            detail="Transcript is empty and cannot be analyzed for word upgrades.",
+        )
+
+    return _run_coach_call(
+        suggest_word_and_sentence_upgrades,
+        transcript=transcript,
+        fillers=payload.fillers,
+        clarity_score=payload.clarity_score,
+        pace_wpm=payload.pace_wpm,
+    )
 
 
 PracticeMode = Literal["interview", "presentation", "self_introduction"]
@@ -538,6 +707,45 @@ def evaluate_practice(payload: PracticeEvaluateRequest) -> dict[str, Any]:
         pace_wpm=payload.pace_wpm,
         filler_count=payload.filler_count,
         clarity_score=payload.clarity_score,
+    )
+
+
+class DebateTopicRequest(BaseModel):
+    topic: str | None = Field(default=None, max_length=500)
+
+
+class DebateEvaluateRequest(BaseModel):
+    topic: str = Field(..., min_length=1, max_length=500)
+    ai_argument: str = Field(..., min_length=1, max_length=2000)
+    transcript: str = Field(..., min_length=1, max_length=10000)
+
+
+@app.post("/games/debate/topic")
+def create_debate_topic(
+    payload: DebateTopicRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Generate a simple debate topic and a <80-word opening AI argument."""
+    return _run_coach_call(generate_debate_argument, topic=payload.topic)
+
+
+@app.post("/games/debate/evaluate")
+def evaluate_debate_rebuttal(
+    payload: DebateEvaluateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Score the user's 30-second spoken debate rebuttal via Gemini (<80 words)."""
+    if not payload.transcript.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="No spoken words were captured in your debate rebuttal.",
+        )
+
+    return _run_coach_call(
+        score_debate_rebuttal,
+        topic=payload.topic,
+        ai_argument=payload.ai_argument,
+        user_transcript=payload.transcript,
     )
 
 

@@ -102,6 +102,21 @@ class TestTranscriber(unittest.TestCase):
         self.assertEqual(kwargs, {"word_timestamps": True})
         self.assertEqual(result["text"], "Test")
 
+    def test_transcribe_audio_forwards_explicit_language_to_whisper(self):
+        fake_segments = [SimpleNamespace(start=0.0, end=1.0, text="Vanakkam", words=[])]
+        fake_info = SimpleNamespace(language="ta", duration=1.0)
+
+        with patch.object(transcriber, "get_whisper_model") as mock_get_model:
+            mock_model = mock_get_model.return_value
+            mock_model.transcribe.return_value = (iter(fake_segments), fake_info)
+
+            result = transcriber.transcribe_audio("dummy.wav", language="ta")
+
+        mock_model.transcribe.assert_called_once_with(
+            "dummy.wav", word_timestamps=True, language="ta"
+        )
+        self.assertEqual(result["language"], "ta")
+
 
 TEST_USER = {
     "id": 1,
@@ -245,6 +260,13 @@ class TestAnalyzeEndpoint(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 500)
         self.assertIn("speech analysis failed", ctx.exception.detail.lower())
 
+    def test_rejects_unsupported_language(self):
+        upload = _make_upload_file(b"valid bytes")
+        with self.assertRaises(HTTPException) as ctx:
+            main.analyze_audio(upload, language="fr", current_user=TEST_USER)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("unsupported language", ctx.exception.detail.lower())
+
     def test_analyze_success_converts_transcribes_analyzes_and_cleans_up(self):
         upload = _make_upload_file(b"valid webm bytes", filename="speech.webm", content_type="audio/webm")
         captured_cmds: list[list[str]] = []
@@ -306,6 +328,9 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             self.assertEqual(parsed["analysis"]["fillers"]["definite_count"], 1)
             self.assertTrue(parsed["analysis"]["volume_consistency"]["available"])
             self.assertIn("score", parsed["analysis"]["clarity"])
+            self.assertIn("newly_unlocked_badges", parsed)
+            unlocked_ids = {b["id"] for b in parsed["newly_unlocked_badges"]}
+            self.assertIn("first_step", unlocked_ids)
 
             # Verify attempt was saved in SQLite under TEST_USER and no audio files exist
             saved_rows = database.get_attempts(user_id=TEST_USER["id"], db_path=test_db_path)

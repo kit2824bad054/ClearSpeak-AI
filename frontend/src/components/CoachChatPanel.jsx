@@ -1,9 +1,20 @@
 import { motion } from "framer-motion";
-import { Bot, Loader2, Send, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
+import {
+  ArrowRight,
+  Bot,
+  Loader2,
+  PenLine,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "../context/AuthContext";
+import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
+import { Skeleton } from "./ui/skeleton";
 
 const SUGGESTED_QUESTIONS = [
   "How can I improve my clarity score?",
@@ -24,6 +35,9 @@ export default function CoachChatPanel({
   const [input, setInput] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState("");
+  const [upgrades, setUpgrades] = useState(null);
+  const [upgradesLoading, setUpgradesLoading] = useState(false);
+  const [upgradesError, setUpgradesError] = useState("");
   const { authFetch } = useAuth();
 
   const abortRef = useRef(null);
@@ -45,6 +59,7 @@ export default function CoachChatPanel({
     pauses: targetResult.analysis.pauses,
     clarity: targetResult.analysis.clarity,
     volume_consistency: targetResult.analysis.volume_consistency ?? null,
+    pitch_expressiveness: targetResult.analysis.pitch_expressiveness ?? null,
   });
 
   const sendQuestion = async (rawQuestion) => {
@@ -145,6 +160,60 @@ export default function CoachChatPanel({
     sendQuestion(input);
   };
 
+  const fetchWordAndSentenceUpgrades = async () => {
+    if (upgradesLoading) return;
+    if (!backendConnected) {
+      setUpgradesError(
+        "Backend is disconnected. Start the backend server and click Retry."
+      );
+      return;
+    }
+
+    let activeResult = result;
+    if (!hasReport) {
+      if (onLoadSampleReport) {
+        activeResult = onLoadSampleReport();
+      }
+      if (!activeResult || !activeResult.transcript?.text) {
+        setUpgradesError("Analyze a recording first or load the Sample Report.");
+        return;
+      }
+    }
+
+    setUpgradesLoading(true);
+    setUpgradesError("");
+
+    try {
+      const response = await authFetch("/chat/suggestions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transcript: activeResult.transcript?.text || "",
+          fillers: activeResult.analysis?.fillers ?? null,
+          clarity_score: activeResult.analysis?.clarity?.score ?? 0,
+          pace_wpm: activeResult.analysis?.pace?.wpm ?? 0,
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        if (response.status === 429) {
+          throw new Error(
+            data?.detail ||
+              "Rate limit reached. Please wait a few seconds and try again."
+          );
+        }
+        throw new Error(
+          data?.detail || `Could not fetch upgrades (HTTP ${response.status}).`
+        );
+      }
+      setUpgrades(data);
+    } catch (err) {
+      setUpgradesError(err.message || "Failed to get word & sentence upgrades.");
+    } finally {
+      setUpgradesLoading(false);
+    }
+  };
+
   return (
     <Card className="p-5 sm:p-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -205,6 +274,136 @@ export default function CoachChatPanel({
           the AI Coach immediately.
         </div>
       )}
+
+      {/* Gemini Word Replacements & Sentence Rewrite Before/After Cards */}
+      <div className="mt-5 rounded-2xl border border-slate-200/80 bg-slate-50/75 p-4 dark:border-slate-800 dark:bg-slate-950/45">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-1.5">
+              <PenLine className="h-4 w-4 text-indigo-600 dark:text-teal-400" />
+              <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                Stronger Words &amp; Sentence Rewrite
+              </h4>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Upgrades repeated or weak words and clarifies one weak sentence
+              using only what you said.
+            </p>
+          </div>
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={fetchWordAndSentenceUpgrades}
+            disabled={upgradesLoading}
+            className="w-fit shrink-0"
+          >
+            {upgradesLoading ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Analyzing Wording...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-teal-400" />
+                <span>
+                  {upgrades ? "Refresh Upgrades" : "Suggest Upgrades"}
+                </span>
+              </>
+            )}
+          </Button>
+        </div>
+
+        {upgradesLoading && (
+          <div className="mt-4 space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Skeleton className="h-20 w-full" />
+              <Skeleton className="h-20 w-full" />
+            </div>
+            <Skeleton className="h-24 w-full" />
+          </div>
+        )}
+
+        {upgradesError && !upgradesLoading && (
+          <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+            {upgradesError}
+          </div>
+        )}
+
+        {upgrades && !upgradesLoading && (
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="mt-4 space-y-4"
+          >
+            {/* Word Replacements Before -> After Cards */}
+            {upgrades.word_replacements?.length > 0 && (
+              <div>
+                <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Word &amp; Phrase Upgrades
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {upgrades.word_replacements.map((item, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-xl border border-slate-200/80 bg-white p-3.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                        <span className="rounded-md bg-rose-50 px-2 py-0.5 text-rose-700 line-through dark:bg-rose-950/50 dark:text-rose-300">
+                          {item.before}
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
+                        <span className="rounded-md bg-teal-50 px-2 py-0.5 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
+                          {item.after}
+                        </span>
+                      </div>
+                      <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                        {item.reason}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Sentence Rewrite Before / After Cards */}
+            {upgrades.sentence_rewrite && (
+              <div>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Sentence Clarity Rewrite
+                  </p>
+                  <Badge variant="default">Nothing invented</Badge>
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="rounded-xl border border-rose-200/70 bg-white p-3.5 dark:border-rose-900/50 dark:bg-slate-900">
+                    <p className="mb-1 text-[11px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                      Before
+                    </p>
+                    <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+                      &ldquo;{upgrades.sentence_rewrite.before}&rdquo;
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-teal-200/80 bg-teal-50/45 p-3.5 dark:border-teal-900/60 dark:bg-teal-950/25">
+                    <p className="mb-1 text-[11px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-400">
+                      After
+                    </p>
+                    <p className="text-sm font-medium leading-relaxed text-slate-900 dark:text-slate-100">
+                      &ldquo;{upgrades.sentence_rewrite.after}&rdquo;
+                    </p>
+                  </div>
+                </div>
+                {upgrades.sentence_rewrite.reason && (
+                  <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                    <strong>Why clearer:</strong> {upgrades.sentence_rewrite.reason}
+                  </p>
+                )}
+              </div>
+            )}
+          </motion.div>
+        )}
+      </div>
 
       {/* Suggested Questions */}
       <div className="mt-4">

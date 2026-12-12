@@ -11,6 +11,7 @@ and optional audio data (via librosa) to compute:
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import json
 import re
 from pathlib import Path
@@ -404,6 +405,148 @@ def analyze_volume_consistency(
     )
 
 
+def analyze_pitch_expressiveness(
+    audio_path: str | Path | None = None,
+    audio_data: tuple[np.ndarray, int] | None = None,
+) -> dict[str, Any]:
+    """Detect monotone delivery via pitch (F0) variation using librosa.yin.
+
+    Expressiveness Score Formula (0-100):
+    ------------------------------------
+    1. Extract voiced fundamental frequency frames (F0 in 65-400 Hz) over active
+       speech segments using librosa.yin, filtering out very quiet frames so
+       background noise and silences do not skew pitch variance.
+    2. Compute pitch Coefficient of Variation: pitch_cv = std(F0) / mean(F0).
+       Using CV normalizes pitch variation across deeper and higher voices.
+    3. Map pitch_cv linearly to 0-100:
+         expressiveness_score = clamp((pitch_cv / 0.20) * 100, 0, 100)
+       - pitch_cv >= 0.20 (20%+ natural pitch variation) -> 100
+       - pitch_cv == 0.0 (flat monotone pitch) -> 0
+    4. Classify delivery:
+       - < 35.0  -> "monotone" (is_monotone=True)
+       - < 65.0  -> "moderate" (is_monotone=False)
+       - >= 65.0 -> "expressive" (is_monotone=False)
+    """
+    unavailable = {
+        "available": False,
+        "expressiveness_score": None,
+        "mean_pitch_hz": None,
+        "pitch_std_hz": None,
+        "pitch_range_hz": None,
+        "pitch_cv": None,
+        "is_monotone": None,
+        "status": "no_audio",
+    }
+    if audio_path is None and audio_data is None:
+        return unavailable
+
+    if audio_data is not None:
+        y_raw, sr = audio_data
+        y = np.asarray(y_raw, dtype=np.float32)
+        if y.ndim > 1:
+            y = librosa.to_mono(y)
+    else:
+        y, sr = librosa.load(str(audio_path), sr=None, mono=True)
+
+    if sr is None or sr <= 0 or len(y) == 0 or float(np.max(np.abs(y))) < 1e-6:
+        return {
+            **unavailable,
+            "available": True,
+            "expressiveness_score": 0.0,
+            "is_monotone": False,
+            "status": "silent",
+        }
+
+    intervals = librosa.effects.split(y, top_db=35)
+    active_y = (
+        np.concatenate([y[start:end] for start, end in intervals])
+        if len(intervals) > 0
+        else y
+    )
+
+    frame_length = min(2048, len(active_y))
+    if frame_length < 256:
+        return {
+            **unavailable,
+            "available": True,
+            "expressiveness_score": 0.0,
+            "is_monotone": False,
+            "status": "insufficient_audio",
+        }
+
+    hop_length = max(64, frame_length // 4)
+    f0 = librosa.yin(
+        active_y,
+        fmin=60.0,
+        fmax=500.0,
+        sr=sr,
+        frame_length=frame_length,
+        hop_length=hop_length,
+    )
+    rms = librosa.feature.rms(
+        y=active_y, frame_length=frame_length, hop_length=hop_length
+    )[0]
+
+    min_len = min(len(f0), len(rms))
+    f0 = f0[:min_len]
+    rms = rms[:min_len]
+
+    energy_threshold = max(float(np.max(rms)) * 0.12, 1e-6)
+    voiced_mask = (
+        np.isfinite(f0)
+        & (f0 >= 65.0)
+        & (f0 <= 480.0)
+        & (rms >= energy_threshold)
+    )
+    voiced_f0 = f0[voiced_mask]
+
+    if len(voiced_f0) < 3:
+        return {
+            **unavailable,
+            "available": True,
+            "expressiveness_score": 0.0,
+            "is_monotone": False,
+            "status": "insufficient_voiced",
+        }
+
+    # Trim extreme octave outliers using 5th-95th percentiles when enough frames exist
+    if len(voiced_f0) >= 10:
+        low_q, high_q = np.percentile(voiced_f0, [5, 95])
+        trimmed = voiced_f0[(voiced_f0 >= low_q) & (voiced_f0 <= high_q)]
+        if len(trimmed) >= 3:
+            voiced_f0 = trimmed
+
+    mean_hz = float(np.mean(voiced_f0))
+    std_hz = float(np.std(voiced_f0))
+    pitch_range_hz = float(np.max(voiced_f0) - np.min(voiced_f0))
+    pitch_cv = (std_hz / mean_hz) if mean_hz > 0 else 0.0
+
+    expressiveness_score = round(
+        max(0.0, min(100.0, (pitch_cv / 0.20) * 100.0)), 1
+    )
+
+    if expressiveness_score < 35.0:
+        status = "monotone"
+        is_monotone = True
+    elif expressiveness_score < 65.0:
+        status = "moderate"
+        is_monotone = False
+    else:
+        status = "expressive"
+        is_monotone = False
+
+    return {
+        "available": True,
+        "expressiveness_score": expressiveness_score,
+        "mean_pitch_hz": round(mean_hz, 1),
+        "pitch_std_hz": round(std_hz, 1),
+        "pitch_range_hz": round(pitch_range_hz, 1),
+        "pitch_cv": round(pitch_cv, 3),
+        "is_monotone": is_monotone,
+        "status": status,
+    }
+
+
 def calculate_clarity_score(
     pace: dict[str, Any],
     fillers: dict[str, Any],
@@ -521,6 +664,9 @@ def analyze_speech(
     volume, audio_duration = analyze_volume_consistency(
         audio_path=audio_path, audio_data=audio_data
     )
+    pitch_expressiveness = analyze_pitch_expressiveness(
+        audio_path=audio_path, audio_data=audio_data
+    )
     duration_seconds = _resolve_duration_seconds(
         words, segments, explicit_duration, audio_duration
     )
@@ -535,7 +681,272 @@ def analyze_speech(
         "fillers": fillers,
         "pauses": pauses,
         "volume_consistency": volume,
+        "pitch_expressiveness": pitch_expressiveness,
         "clarity": clarity,
+    }
+
+
+def _extract_attempt_metrics(attempt: dict[str, Any]) -> dict[str, Any]:
+    """Read key metrics uniformly from a saved attempt row or analysis dict."""
+    analysis = attempt.get("analysis") if "analysis" in attempt else attempt
+    pace = analysis.get("pace", {}) if isinstance(analysis, dict) else {}
+    fillers = analysis.get("fillers", {}) if isinstance(analysis, dict) else {}
+    pauses = analysis.get("pauses", {}) if isinstance(analysis, dict) else {}
+    clarity = analysis.get("clarity", {}) if isinstance(analysis, dict) else {}
+    pitch = (
+        analysis.get("pitch_expressiveness", {})
+        if isinstance(analysis, dict)
+        else {}
+    )
+
+    clarity_val = attempt.get("clarity_score", clarity.get("score", 0.0))
+    wpm_val = attempt.get("wpm", pace.get("wpm", 0.0))
+    filler_val = attempt.get("filler_count", fillers.get("total_count", 0))
+    pause_val = pauses.get("count", 0)
+    express_val = (
+        pitch.get("expressiveness_score")
+        if pitch.get("available") and pitch.get("expressiveness_score") is not None
+        else None
+    )
+
+    return {
+        "clarity_score": float(clarity_val or 0.0),
+        "wpm": float(wpm_val or 0.0),
+        "filler_count": int(filler_val or 0),
+        "pause_count": int(pause_val or 0),
+        "expressiveness_score": float(express_val)
+        if express_val is not None
+        else None,
+    }
+
+
+def _pct_improvement(
+    baseline_val: float, current_val: float, higher_is_better: bool = True
+) -> float | None:
+    """Compute signed improvement percentage where positive always means better."""
+    if baseline_val == 0:
+        if current_val == 0:
+            return 0.0
+        return 100.0 if (current_val > 0) == higher_is_better else -100.0
+
+    raw_delta = (
+        (current_val - baseline_val)
+        if higher_is_better
+        else (baseline_val - current_val)
+    )
+    return round((raw_delta / abs(baseline_val)) * 100.0, 1)
+
+
+def _pace_distance_from_target(wpm: float) -> float:
+    if TARGET_WPM_MIN <= wpm <= TARGET_WPM_MAX:
+        return 0.0
+    if wpm < TARGET_WPM_MIN:
+        return TARGET_WPM_MIN - wpm
+    return wpm - TARGET_WPM_MAX
+
+
+def compare_attempts(
+    baseline_attempt: dict[str, Any],
+    current_attempt: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare two saved attempts side by side with improvement percentages."""
+    base = _extract_attempt_metrics(baseline_attempt)
+    curr = _extract_attempt_metrics(current_attempt)
+
+    clarity_pct = _pct_improvement(
+        base["clarity_score"], curr["clarity_score"], higher_is_better=True
+    )
+    filler_pct = _pct_improvement(
+        float(base["filler_count"]),
+        float(curr["filler_count"]),
+        higher_is_better=False,
+    )
+    pause_pct = _pct_improvement(
+        float(base["pause_count"]),
+        float(curr["pause_count"]),
+        higher_is_better=False,
+    )
+
+    base_pace_dist = _pace_distance_from_target(base["wpm"])
+    curr_pace_dist = _pace_distance_from_target(curr["wpm"])
+    pace_pct = _pct_improvement(
+        base_pace_dist, curr_pace_dist, higher_is_better=False
+    )
+
+    express_pct = None
+    if (
+        base["expressiveness_score"] is not None
+        and curr["expressiveness_score"] is not None
+    ):
+        express_pct = _pct_improvement(
+            base["expressiveness_score"],
+            curr["expressiveness_score"],
+            higher_is_better=True,
+        )
+
+    metrics = {
+        "clarity_score": {
+            "baseline": round(base["clarity_score"], 1),
+            "current": round(curr["clarity_score"], 1),
+            "delta": round(curr["clarity_score"] - base["clarity_score"], 1),
+            "improvement_percent": clarity_pct,
+            "improved": curr["clarity_score"] > base["clarity_score"],
+        },
+        "wpm": {
+            "baseline": round(base["wpm"], 1),
+            "current": round(curr["wpm"], 1),
+            "delta": round(curr["wpm"] - base["wpm"], 1),
+            "target_distance_baseline": round(base_pace_dist, 1),
+            "target_distance_current": round(curr_pace_dist, 1),
+            "improvement_percent": pace_pct,
+            "improved": curr_pace_dist < base_pace_dist
+            or (curr_pace_dist == 0.0 and base_pace_dist == 0.0),
+        },
+        "filler_count": {
+            "baseline": base["filler_count"],
+            "current": curr["filler_count"],
+            "delta": curr["filler_count"] - base["filler_count"],
+            "improvement_percent": filler_pct,
+            "improved": curr["filler_count"] < base["filler_count"],
+        },
+        "pause_count": {
+            "baseline": base["pause_count"],
+            "current": curr["pause_count"],
+            "delta": curr["pause_count"] - base["pause_count"],
+            "improvement_percent": pause_pct,
+            "improved": curr["pause_count"] < base["pause_count"],
+        },
+        "expressiveness_score": {
+            "baseline": base["expressiveness_score"],
+            "current": curr["expressiveness_score"],
+            "delta": round(
+                curr["expressiveness_score"] - base["expressiveness_score"], 1
+            )
+            if express_pct is not None
+            else None,
+            "improvement_percent": express_pct,
+            "improved": (
+                curr["expressiveness_score"] > base["expressiveness_score"]
+                if express_pct is not None
+                else None
+            ),
+        },
+    }
+
+    summary_parts = []
+    if clarity_pct is not None:
+        verb = "improved" if clarity_pct >= 0 else "changed"
+        summary_parts.append(f"Clarity {verb} by {clarity_pct:+.1f}%")
+    if filler_pct is not None and base["filler_count"] != curr["filler_count"]:
+        summary_parts.append(
+            f"fillers {'reduced' if filler_pct > 0 else 'increased'} by {abs(filler_pct):.1f}%"
+        )
+
+    return {
+        "baseline_id": baseline_attempt.get("id"),
+        "current_id": current_attempt.get("id"),
+        "baseline_created_at": baseline_attempt.get("created_at"),
+        "current_created_at": current_attempt.get("created_at"),
+        "metrics": metrics,
+        "summary": ", ".join(summary_parts) + "."
+        if summary_parts
+        else "Both attempts performed identically.",
+    }
+
+
+def _tokenize_for_script(text: str) -> list[tuple[str, str]]:
+    """Return list of (display_token, normalized_clean_word) pairs."""
+    tokens: list[tuple[str, str]] = []
+    for raw in str(text or "").split():
+        clean = _clean_token(raw)
+        if clean:
+            tokens.append((raw.strip(), clean))
+    return tokens
+
+
+def compare_script(script_text: str, spoken_text: str) -> dict[str, Any]:
+    """Compare a pasted script against spoken transcript for missed, added, and changed words."""
+    expected = _tokenize_for_script(script_text)
+    actual = _tokenize_for_script(spoken_text)
+
+    expected_clean = [tok[1] for tok in expected]
+    actual_clean = [tok[1] for tok in actual]
+
+    matcher = SequenceMatcher(None, expected_clean, actual_clean, autojunk=False)
+
+    missed_words: list[str] = []
+    added_words: list[str] = []
+    changed_words: list[dict[str, str]] = []
+    aligned_diff: list[dict[str, str]] = []
+    matched_count = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                matched_count += 1
+                aligned_diff.append(
+                    {
+                        "type": "equal",
+                        "script_word": expected[i1 + k][0],
+                        "spoken_word": actual[j1 + k][0],
+                    }
+                )
+        elif tag == "delete":
+            for k in range(i1, i2):
+                word = expected[k][0]
+                missed_words.append(word)
+                aligned_diff.append({"type": "missed", "script_word": word})
+        elif tag == "insert":
+            for k in range(j1, j2):
+                word = actual[k][0]
+                added_words.append(word)
+                aligned_diff.append({"type": "added", "spoken_word": word})
+        elif tag == "replace":
+            del_slice = expected[i1:i2]
+            ins_slice = actual[j1:j2]
+            paired = min(len(del_slice), len(ins_slice))
+
+            for k in range(paired):
+                exp_w = del_slice[k][0]
+                act_w = ins_slice[k][0]
+                changed_words.append({"expected": exp_w, "actual": act_w})
+                aligned_diff.append(
+                    {
+                        "type": "changed",
+                        "script_word": exp_w,
+                        "spoken_word": act_w,
+                    }
+                )
+
+            for k in range(paired, len(del_slice)):
+                word = del_slice[k][0]
+                missed_words.append(word)
+                aligned_diff.append({"type": "missed", "script_word": word})
+
+            for k in range(paired, len(ins_slice)):
+                word = ins_slice[k][0]
+                added_words.append(word)
+                aligned_diff.append({"type": "added", "spoken_word": word})
+
+    script_count = len(expected)
+    accuracy_percent = (
+        round((matched_count / script_count) * 100.0, 1)
+        if script_count > 0
+        else 0.0
+    )
+
+    return {
+        "script_word_count": script_count,
+        "spoken_word_count": len(actual),
+        "matched_count": matched_count,
+        "accuracy_percent": accuracy_percent,
+        "missed_count": len(missed_words),
+        "added_count": len(added_words),
+        "changed_count": len(changed_words),
+        "missed_words": missed_words,
+        "added_words": added_words,
+        "changed_words": changed_words,
+        "aligned_diff": aligned_diff,
     }
 
 

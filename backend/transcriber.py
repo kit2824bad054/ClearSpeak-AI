@@ -13,6 +13,7 @@ from faster_whisper import WhisperModel
 
 DEFAULT_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "base")
 TARGET_SAMPLE_RATE = 16000
+SUPPORTED_LANGUAGES = {"en": "English", "ta": "Tamil", "hi": "Hindi"}
 
 _model_lock = threading.Lock()
 _cached_models: dict[str, WhisperModel] = {}
@@ -44,13 +45,17 @@ def _prepare_audio_input(audio_input: str | Path | np.ndarray) -> str | np.ndarr
 def transcribe_audio(
     audio_path: str | Path | np.ndarray,
     model_size: str = DEFAULT_MODEL_SIZE,
+    language: str | None = None,
 ) -> dict[str, Any]:
     """Transcribe an audio file or 16 kHz float32 array and return text + word-level timestamps."""
     model = get_whisper_model(model_size)
     audio_payload = _prepare_audio_input(audio_path)
+    transcribe_kwargs: dict[str, Any] = {"word_timestamps": True}
+    if language:
+        transcribe_kwargs["language"] = language
     segments_iter, info = model.transcribe(
         audio_payload,
-        word_timestamps=True,
+        **transcribe_kwargs,
     )
 
     segments: list[dict[str, Any]] = []

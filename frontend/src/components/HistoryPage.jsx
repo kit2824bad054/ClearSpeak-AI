@@ -1,14 +1,26 @@
 import { motion } from "framer-motion";
 import {
+  ArrowDownRight,
+  ArrowRight,
+  ArrowUpRight,
   Award,
+  CalendarDays,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Crown,
   Flame,
+  GitCompare,
+  Loader2,
   Mic,
   RefreshCw,
+  ShieldCheck,
+  Sparkles,
   Target,
   Trash2,
   TrendingUp,
+  Trophy,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -125,10 +137,17 @@ export default function HistoryPage({
   const [editingGoals, setEditingGoals] = useState(false);
   const [savingGoals, setSavingGoals] = useState(false);
   const [stats, setStats] = useState(null);
+  const [gamification, setGamification] = useState(null);
+  const [optInSaving, setOptInSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [deletingId, setDeletingId] = useState(null);
   const [expandedId, setExpandedId] = useState(null);
+  const [baselineId, setBaselineId] = useState("");
+  const [currentId, setCurrentId] = useState("");
+  const [comparison, setComparison] = useState(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState("");
   const { authFetch } = useAuth();
   const navigate = useNavigate();
 
@@ -147,13 +166,33 @@ export default function HistoryPage({
       if (!response.ok) {
         throw new Error(data?.detail || "Could not load history.");
       }
-      setAttempts(data.attempts || []);
+      const list = data.attempts || [];
+      setAttempts(list);
+      if (list.length >= 2) {
+        setBaselineId((prev) =>
+          prev && list.some((a) => String(a.id) === String(prev))
+            ? prev
+            : String(list[1].id)
+        );
+        setCurrentId((prev) =>
+          prev && list.some((a) => String(a.id) === String(prev))
+            ? prev
+            : String(list[0].id)
+        );
+      } else {
+        setBaselineId("");
+        setCurrentId("");
+        setComparison(null);
+      }
       if (data.goals) {
         setGoals(data.goals);
         setDraftGoals(data.goals);
       }
       if (data.stats) {
         setStats(data.stats);
+      }
+      if (data.gamification) {
+        setGamification(data.gamification);
       }
     } catch (err) {
       setError(
@@ -170,6 +209,46 @@ export default function HistoryPage({
   useEffect(() => {
     fetchHistory();
   }, [fetchHistory]);
+
+  useEffect(() => {
+    if (!baselineId || !currentId || attempts.length < 2) {
+      setComparison(null);
+      return;
+    }
+
+    let cancelled = false;
+    const runCompare = async () => {
+      setCompareLoading(true);
+      setCompareError("");
+      try {
+        const res = await authFetch(
+          `/history/compare?baseline_id=${encodeURIComponent(
+            baselineId
+          )}&current_id=${encodeURIComponent(currentId)}`
+        );
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(data?.detail || "Could not compare selected attempts.");
+        }
+        if (!cancelled) {
+          setComparison(data);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setCompareError(err.message || "Comparison failed.");
+        }
+      } finally {
+        if (!cancelled) {
+          setCompareLoading(false);
+        }
+      }
+    };
+
+    runCompare();
+    return () => {
+      cancelled = true;
+    };
+  }, [authFetch, baselineId, currentId, attempts.length]);
 
   const handleDelete = async (attemptId) => {
     setDeletingId(attemptId);
@@ -218,6 +297,32 @@ export default function HistoryPage({
       setError(err.message || "Failed to save goals.");
     } finally {
       setSavingGoals(false);
+    }
+  };
+
+  const handleToggleLeaderboardOptIn = async (nextOptIn) => {
+    if (optInSaving) return;
+    setOptInSaving(true);
+    setError("");
+    try {
+      const res = await authFetch("/gamification/leaderboard-opt-in", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ opt_in: Boolean(nextOptIn) }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.detail || "Could not update leaderboard setting.");
+      }
+      setGamification((prev) => ({
+        ...(prev || {}),
+        leaderboard_opt_in: data.leaderboard_opt_in,
+        weekly_leaderboard: data.weekly_leaderboard || [],
+      }));
+    } catch (err) {
+      setError(err.message || "Failed to update leaderboard preference.");
+    } finally {
+      setOptInSaving(false);
     }
   };
 
@@ -299,14 +404,27 @@ export default function HistoryPage({
         <>
           {/* Streaks, Daily Goal & User Goals */}
           <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {/* Daily Streak */}
+              {/* Daily Streak */}
             <Card className="p-5 transition-transform duration-200 hover:-translate-y-0.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Flame className="h-4 w-4 text-indigo-600 dark:text-teal-400" />
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Daily Streak
-                  </h3>
+                  <Flame
+                    className={`h-5 w-5 ${
+                      stats?.streak_flame?.active
+                        ? "animate-pulse fill-amber-500 text-amber-500"
+                        : "text-slate-400"
+                    }`}
+                  />
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                      Streak Flame
+                    </h3>
+                    {stats?.streak_flame?.label && (
+                      <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                        {stats.streak_flame.label}
+                      </p>
+                    )}
+                  </div>
                 </div>
                 <Badge variant={stats?.daily_goal_met ? "teal" : "default"}>
                   {stats?.daily_goal_met
@@ -519,7 +637,110 @@ export default function HistoryPage({
             </Card>
           </section>
 
-          {/* Progress Badges */}
+          {/* Weekly Progress Summary Card */}
+          {stats?.weekly_summary && (
+            <Card className="p-5 sm:p-6">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-center gap-2.5">
+                  <CalendarDays className="h-5 w-5 text-indigo-600 dark:text-teal-400" />
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                      Weekly Progress Summary (Last 7 Days)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {stats.weekly_summary.active_days} of 7 active practice days
+                      &middot; {stats.weekly_summary.total_minutes} min spoken
+                    </p>
+                  </div>
+                </div>
+
+                {stats.weekly_summary.clarity_delta !== null && (
+                  <Badge
+                    variant={
+                      stats.weekly_summary.clarity_delta >= 0 ? "teal" : "warning"
+                    }
+                  >
+                    {stats.weekly_summary.clarity_delta >= 0 ? "+" : ""}
+                    {stats.weekly_summary.clarity_delta} clarity pts vs last week
+                  </Badge>
+                )}
+              </div>
+
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-xl border border-slate-200/75 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Sessions
+                  </p>
+                  <p className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {stats.weekly_summary.attempts_count}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200/75 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Weekly Clarity
+                  </p>
+                  <p className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {stats.weekly_summary.avg_clarity ?? "—"}
+                    {stats.weekly_summary.avg_clarity !== null ? "/100" : ""}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200/75 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Weekly Pace
+                  </p>
+                  <p className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {stats.weekly_summary.avg_wpm ?? "—"}
+                    {stats.weekly_summary.avg_wpm !== null ? " WPM" : ""}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200/75 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Avg Fillers
+                  </p>
+                  <p className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {stats.weekly_summary.avg_fillers ?? "—"}
+                  </p>
+                </div>
+              </div>
+
+              {/* 7-Day Activity Dots */}
+              {stats.weekly_summary.days?.length > 0 && (
+                <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-slate-200/70 bg-slate-50/60 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    7-Day Activity
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {stats.weekly_summary.days.map((d) => {
+                      const label = new Date(d.date + "T00:00:00").toLocaleDateString(
+                        undefined,
+                        { weekday: "narrow" }
+                      );
+                      return (
+                        <div
+                          key={d.date}
+                          title={`${d.date}: ${d.practiced ? "Practiced" : "Rest day"}`}
+                          className="flex flex-col items-center gap-1"
+                        >
+                          <span
+                            className={`h-3.5 w-3.5 rounded-full transition ${
+                              d.practiced
+                                ? "bg-gradient-to-tr from-indigo-600 to-teal-400 shadow-xs"
+                                : "bg-slate-200 dark:bg-slate-800"
+                            }`}
+                          />
+                          <span className="text-[10px] font-semibold text-slate-400">
+                            {label}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </Card>
+          )}
+
+          {/* Progress Badges with Unlock Animation */}
           {stats?.badges && (
             <Card className="p-5">
               <div className="mb-3 flex items-center justify-between">
@@ -535,13 +756,26 @@ export default function HistoryPage({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                {stats.badges.map((badge) => (
-                  <div
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {stats.badges.map((badge, idx) => (
+                  <motion.div
                     key={badge.id}
+                    initial={badge.unlocked ? { opacity: 0, scale: 0.9 } : { opacity: 0.7 }}
+                    animate={
+                      badge.unlocked
+                        ? { opacity: 1, scale: 1 }
+                        : { opacity: 0.7, scale: 1 }
+                    }
+                    transition={{
+                      type: "spring",
+                      stiffness: 260,
+                      damping: 20,
+                      delay: badge.unlocked ? Math.min(idx * 0.05, 0.3) : 0,
+                    }}
+                    whileHover={badge.unlocked ? { y: -2, scale: 1.015 } : {}}
                     className={`rounded-xl border p-3.5 transition ${
                       badge.unlocked
-                        ? "border-teal-200/80 bg-gradient-to-br from-indigo-50/50 to-teal-50/70 dark:border-teal-800/60 dark:from-indigo-950/30 dark:to-teal-950/30"
+                        ? "border-teal-300/80 bg-gradient-to-br from-indigo-50/70 via-white to-teal-50/80 shadow-xs dark:border-teal-800/60 dark:from-indigo-950/35 dark:via-slate-900/60 dark:to-teal-950/35"
                         : "border-slate-200/80 bg-slate-50/70 opacity-70 dark:border-slate-800 dark:bg-slate-800/40"
                     }`}
                   >
@@ -550,16 +784,215 @@ export default function HistoryPage({
                         {badge.title}
                       </p>
                       <Badge variant={badge.unlocked ? "teal" : "default"}>
+                        {badge.unlocked && (
+                          <motion.span
+                            animate={{ rotate: [0, -10, 10, 0] }}
+                            transition={{ duration: 0.5, delay: Math.min(idx * 0.06, 0.35) }}
+                            className="inline-flex"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                          </motion.span>
+                        )}
                         {badge.unlocked ? "Earned" : "Locked"}
                       </Badge>
                     </div>
                     <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
                       {badge.description}
                     </p>
-                  </div>
+                  </motion.div>
                 ))}
               </div>
             </Card>
+          )}
+
+          {/* Level, XP & Daily Challenges + Opt-In Weekly Leaderboard */}
+          {gamification && (
+            <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              {/* XP, Level & Daily Challenges */}
+              <Card className="space-y-5 p-5 lg:col-span-7">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="bg-brand-gradient flex h-10 w-10 items-center justify-center rounded-xl text-white shadow-sm">
+                      <Trophy className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                        Level {gamification.xp_info?.level ?? 1} ·{" "}
+                        {gamification.xp_info?.title || "Starter Voice"}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        XP rewards practice and improvement over your previous
+                        clips.
+                      </p>
+                    </div>
+                  </div>
+                  <Badge variant="brand">
+                    <Zap className="h-3 w-3" />
+                    {gamification.xp_info?.total_xp ?? 0} XP
+                  </Badge>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <span>
+                      Progress to Level {(gamification.xp_info?.level ?? 1) + 1}
+                    </span>
+                    <span className="font-semibold tabular-nums">
+                      {gamification.xp_info?.xp_needed_for_next ?? 100} XP left
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-teal-400 transition-all duration-500"
+                      style={{
+                        width: `${gamification.xp_info?.progress_percent ?? 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {gamification.daily_challenges?.length > 0 && (
+                  <div className="space-y-2.5">
+                    <p className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Daily Challenges
+                    </p>
+                    <div className="space-y-2">
+                      {gamification.daily_challenges.map((ch) => (
+                        <div
+                          key={ch.id}
+                          className={`flex items-center justify-between gap-3 rounded-xl border p-3 ${
+                            ch.completed
+                              ? "border-teal-300/80 bg-teal-50/60 dark:border-teal-800/60 dark:bg-teal-950/25"
+                              : "border-slate-200/80 bg-slate-50/80 dark:border-slate-800 dark:bg-slate-800/45"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white">
+                              {ch.title}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {ch.description}
+                            </p>
+                          </div>
+                          <Badge
+                            variant={ch.completed ? "teal" : "indigo"}
+                            className="shrink-0"
+                          >
+                            {ch.completed ? (
+                              <>
+                                <CheckCircle2 className="h-3 w-3" />
+                                Done
+                              </>
+                            ) : (
+                              `+${ch.xp_reward} XP`
+                            )}
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </Card>
+
+              {/* Weekly Leaderboard (Opt-In, Display Names Only) */}
+              <Card className="flex flex-col justify-between space-y-4 p-5 lg:col-span-5">
+                <div className="space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Crown className="h-4 w-4 text-amber-500" />
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                          Weekly Leaderboard
+                        </h3>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Opt-in only · Display names shown (never emails)
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(gamification.leaderboard_opt_in)}
+                      disabled={optInSaving}
+                      onClick={() =>
+                        handleToggleLeaderboardOptIn(
+                          !gamification.leaderboard_opt_in
+                        )
+                      }
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold transition ${
+                        gamification.leaderboard_opt_in
+                          ? "border-teal-300 bg-teal-50 text-teal-800 dark:border-teal-700 dark:bg-teal-950/60 dark:text-teal-200"
+                          : "border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      }`}
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>
+                        {optInSaving
+                          ? "Saving..."
+                          : gamification.leaderboard_opt_in
+                          ? "Joined"
+                          : "Opt In"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {gamification.weekly_leaderboard?.length > 0 ? (
+                    <div className="space-y-2">
+                      {gamification.weekly_leaderboard.map((entry) => (
+                        <div
+                          key={`${entry.rank}-${entry.name}`}
+                          className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs ${
+                            entry.is_current_user
+                              ? "border-indigo-300 bg-indigo-50/70 dark:border-teal-700 dark:bg-teal-950/35"
+                              : "border-slate-200/80 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-800/45"
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-extrabold ${
+                                entry.rank === 1
+                                  ? "bg-amber-400 text-slate-950"
+                                  : entry.rank === 2
+                                  ? "bg-slate-300 text-slate-900"
+                                  : entry.rank === 3
+                                  ? "bg-amber-700 text-white"
+                                  : "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200"
+                              }`}
+                            >
+                              {entry.rank}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="truncate font-bold text-slate-900 dark:text-white">
+                                {entry.name}{" "}
+                                {entry.is_current_user && (
+                                  <span className="text-[10px] font-semibold text-indigo-600 dark:text-teal-400">
+                                    (You)
+                                  </span>
+                                )}
+                              </p>
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                Lv {entry.level} · {entry.title}
+                              </p>
+                            </div>
+                          </div>
+
+                          <Badge variant="brand" className="shrink-0">
+                            {entry.weekly_xp} XP
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                      No opted-in speakers this week yet. Toggle{" "}
+                      <strong>Opt In</strong> above to share your display name
+                      and weekly XP.
+                    </div>
+                  )}
+                </div>
+              </Card>
+            </section>
           )}
 
           {attempts.length === 0 ? (
@@ -610,6 +1043,198 @@ export default function HistoryPage({
                   </p>
                 </Card>
               </section>
+
+              {/* Compare Two Attempts Side by Side */}
+              {attempts.length >= 2 && (
+                <Card className="p-5 sm:p-6">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-start gap-2.5">
+                      <GitCompare className="mt-0.5 h-5 w-5 shrink-0 text-indigo-600 dark:text-teal-400" />
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                          Compare Two Attempts Side by Side
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {comparison?.summary ||
+                            "Select a baseline attempt and a newer attempt to measure improvement percentages."}
+                        </p>
+                      </div>
+                    </div>
+
+                    {compareLoading && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600 dark:text-teal-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Comparing...
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Selectors */}
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="space-y-1 text-xs">
+                      <span className="font-semibold text-slate-500 dark:text-slate-400">
+                        Attempt A (Baseline)
+                      </span>
+                      <select
+                        value={baselineId}
+                        onChange={(e) => setBaselineId(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      >
+                        {attempts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            #{a.id} · {formatDate(a.created_at)} ({a.clarity_score}/100)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="space-y-1 text-xs">
+                      <span className="font-semibold text-slate-500 dark:text-slate-400">
+                        Attempt B (Compare Against)
+                      </span>
+                      <select
+                        value={currentId}
+                        onChange={(e) => setCurrentId(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      >
+                        {attempts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            #{a.id} · {formatDate(a.created_at)} ({a.clarity_score}/100)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {compareError && (
+                    <p className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                      {compareError}
+                    </p>
+                  )}
+
+                  {comparison?.metrics && (
+                    <div className="mt-4 space-y-4">
+                      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        {[
+                          {
+                            key: "clarity_score",
+                            label: "Clarity Score",
+                            unit: "/100",
+                          },
+                          {
+                            key: "wpm",
+                            label: "Pace (Target 130-160)",
+                            unit: " WPM",
+                          },
+                          {
+                            key: "filler_count",
+                            label: "Filler Words",
+                            unit: "",
+                          },
+                          {
+                            key: "pause_count",
+                            label: "Long Pauses",
+                            unit: "",
+                          },
+                          ...(comparison.metrics.expressiveness_score?.improvement_percent !== null
+                            ? [
+                                {
+                                  key: "expressiveness_score",
+                                  label: "Expressiveness",
+                                  unit: "/100",
+                                },
+                              ]
+                            : []),
+                        ].map((item) => {
+                          const m = comparison.metrics[item.key];
+                          if (!m) return null;
+                          const pct = m.improvement_percent;
+                          const isPositive = pct > 0;
+                          const isNegative = pct < 0;
+                          return (
+                            <div
+                              key={item.key}
+                              className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-800/50"
+                            >
+                              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                {item.label}
+                              </p>
+                              <div className="mt-2 flex items-center gap-1.5 text-sm font-bold text-slate-900 tabular-nums dark:text-white">
+                                <span className="text-slate-500 dark:text-slate-400">
+                                  {m.baseline}
+                                  {item.unit}
+                                </span>
+                                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                <span>
+                                  {m.current}
+                                  {item.unit}
+                                </span>
+                              </div>
+                              <div className="mt-2">
+                                <Badge
+                                  variant={
+                                    isPositive
+                                      ? "teal"
+                                      : isNegative
+                                      ? "danger"
+                                      : "default"
+                                  }
+                                >
+                                  {isPositive && (
+                                    <ArrowUpRight className="h-3 w-3" />
+                                  )}
+                                  {isNegative && (
+                                    <ArrowDownRight className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {pct > 0 ? `+${pct}%` : `${pct}%`}{" "}
+                                    {isPositive
+                                      ? "better"
+                                      : isNegative
+                                      ? "worse"
+                                      : "no change"}
+                                  </span>
+                                </Badge>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Side-by-side Transcripts */}
+                      {(() => {
+                        const attA = attempts.find(
+                          (a) => String(a.id) === String(baselineId)
+                        );
+                        const attB = attempts.find(
+                          (a) => String(a.id) === String(currentId)
+                        );
+                        if (!attA || !attB) return null;
+                        return (
+                          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
+                              <p className="mb-1 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                Attempt A (#{attA.id})
+                              </p>
+                              <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                                {attA.transcript}
+                              </p>
+                            </div>
+                            <div className="rounded-xl border border-teal-200/70 bg-teal-50/40 p-3.5 dark:border-teal-900/50 dark:bg-teal-950/20">
+                              <p className="mb-1 text-[11px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-400">
+                                Attempt B (#{attB.id})
+                              </p>
+                              <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200">
+                                {attB.transcript}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+                </Card>
+              )}
 
               {/* Progress Charts */}
               <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">

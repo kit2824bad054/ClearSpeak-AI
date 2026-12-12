@@ -147,6 +147,160 @@ class TestSpeechCoach(unittest.TestCase):
 
         self.assertEqual(res, {"reply": "Nice work at 78.5/100!"})
 
+    def test_suggest_word_and_sentence_upgrades_enforces_no_invention(self):
+        captured = {}
+
+        class FakeModels:
+            def generate_content(self, *, model, contents, config):
+                captured["system_instruction"] = config.system_instruction
+                captured["contents"] = contents
+                return SimpleNamespace(
+                    text="""{
+                        "word_replacements": [
+                            {
+                                "before": "very good",
+                                "after": "effective",
+                                "reason": "More specific than 'very good'."
+                            }
+                        ],
+                        "sentence_rewrite": {
+                            "before": "Hello um everyone today I want to like explain my project.",
+                            "after": "Hello everyone, today I will explain my project.",
+                            "reason": "Removes fillers and states your topic directly."
+                        }
+                    }"""
+                )
+
+        class FakeClient:
+            def __init__(self, api_key, **_kwargs):
+                self.models = FakeModels()
+
+        with patch.object(coach, "load_dotenv"), patch.dict(
+            os.environ, {"GEMINI_API_KEY": "test-key-123"}, clear=False
+        ), patch.object(coach.genai, "Client", FakeClient):
+            res = coach.suggest_word_and_sentence_upgrades(
+                transcript="Hello um everyone today I want to like explain my project. It was very good.",
+                fillers={"total_count": 2},
+                clarity_score=78.5,
+                pace_wpm=126.9,
+            )
+
+        sys_inst = captured["system_instruction"].lower()
+        self.assertIn("never invent", sys_inst)
+        self.assertEqual(len(res["word_replacements"]), 1)
+        self.assertEqual(res["word_replacements"][0]["before"], "very good")
+        self.assertEqual(res["word_replacements"][0]["after"], "effective")
+        self.assertIsNotNone(res["sentence_rewrite"])
+        self.assertEqual(
+            res["sentence_rewrite"]["after"],
+            "Hello everyone, today I will explain my project.",
+        )
+
+    def test_suggest_coach_upgrades_endpoint_validation_and_success(self):
+        with self.assertRaises(HTTPException) as ctx:
+            main.suggest_coach_upgrades(
+                main.CoachSuggestionsRequest(transcript="   "),
+                current_user={"id": 1},
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        fake_upgrades = {
+            "word_replacements": [
+                {"before": "stuff", "after": "tasks", "reason": "Clearer noun."}
+            ],
+            "sentence_rewrite": {
+                "before": "I did some stuff yesterday.",
+                "after": "I completed those tasks yesterday.",
+                "reason": "Direct and specific.",
+            },
+        }
+        with patch.object(
+            main, "suggest_word_and_sentence_upgrades", return_value=fake_upgrades
+        ):
+            out = main.suggest_coach_upgrades(
+                main.CoachSuggestionsRequest(
+                    transcript="I did some stuff yesterday.",
+                    clarity_score=80.0,
+                    pace_wpm=140.0,
+                ),
+                current_user={"id": 1},
+            )
+        self.assertEqual(out, fake_upgrades)
+
+    def test_debate_argument_and_scoring_stay_under_80_words(self):
+        long_text = "word " * 120
+
+        class FakeModelsArg:
+            def generate_content(self, **_kwargs):
+                return SimpleNamespace(
+                    text=json_str_arg
+                )
+
+        import json
+        json_str_arg = json.dumps(
+            {
+                "topic": "Should college homework be optional?",
+                "ai_stance": "For",
+                "user_stance": "Against",
+                "ai_argument": long_text.strip(),
+            }
+        )
+
+        class FakeClientArg:
+            def __init__(self, api_key, **_kwargs):
+                self.models = FakeModelsArg()
+
+        with patch.object(coach, "load_dotenv"), patch.dict(
+            os.environ, {"GEMINI_API_KEY": "test-key-123"}, clear=False
+        ), patch.object(coach.genai, "Client", FakeClientArg):
+            arg_res = coach.generate_debate_argument("Should college homework be optional?")
+
+        self.assertLess(len(arg_res["ai_argument"].split()), 80)
+
+        json_str_score = json.dumps(
+            {
+                "structure_score": 14,
+                "clarity_score": 8,
+                "persuasiveness_score": 0,
+                "feedback": ("good point " * 35).strip(),
+                "tip": ("speak clearly " * 25).strip(),
+            }
+        )
+
+        class FakeModelsScore:
+            def generate_content(self, **_kwargs):
+                return SimpleNamespace(text=json_str_score)
+
+        class FakeClientScore:
+            def __init__(self, api_key, **_kwargs):
+                self.models = FakeModelsScore()
+
+        with patch.object(coach, "load_dotenv"), patch.dict(
+            os.environ, {"GEMINI_API_KEY": "test-key-123"}, clear=False
+        ), patch.object(coach.genai, "Client", FakeClientScore):
+            score_res = coach.score_debate_rebuttal(
+                topic="Should college homework be optional?",
+                ai_argument=arg_res["ai_argument"],
+                user_transcript="Homework helps students practice concepts outside class.",
+            )
+
+        self.assertEqual(score_res["structure_score"], 10)
+        self.assertEqual(score_res["clarity_score"], 8)
+        self.assertEqual(score_res["persuasiveness_score"], 1)
+        combined_words = (score_res["feedback"] + " " + score_res["tip"]).split()
+        self.assertLess(len(combined_words), 80)
+
+        with self.assertRaises(HTTPException) as ctx:
+            main.evaluate_debate_rebuttal(
+                main.DebateEvaluateRequest(
+                    topic="Test?",
+                    ai_argument="Short argument.",
+                    transcript="   ",
+                ),
+                current_user={"id": 1},
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

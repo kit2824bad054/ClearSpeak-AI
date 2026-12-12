@@ -1,16 +1,24 @@
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AudioLines,
+  Award,
   BarChart3,
+  CheckCircle2,
+  Dumbbell,
+  Flame,
+  Gamepad2,
   LogOut,
   Menu,
   Mic,
   Moon,
   Sparkles,
   Sun,
+  Volume2,
+  VolumeX,
   X,
+  Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BrowserRouter,
   Navigate,
@@ -22,16 +30,28 @@ import {
 import AnalysisReport from "./components/AnalysisReport";
 import AuthPage from "./components/AuthPage";
 import CoachChatPanel from "./components/CoachChatPanel";
+import DrillsPage from "./components/DrillsPage";
+import GamesPage from "./components/GamesPage";
 import HistoryPage from "./components/HistoryPage";
 import PracticeFeedbackCard from "./components/PracticeFeedbackCard";
 import PracticeModePanel from "./components/PracticeModePanel";
 import ProtectedRoute from "./components/ProtectedRoute";
+import LevelUpModal from "./components/LevelUpModal";
+import ScriptComparisonCard from "./components/ScriptComparisonCard";
 import SpeechRecorder from "./components/SpeechRecorder";
+import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
 import { EmptyState } from "./components/ui/empty-state";
 import { Skeleton } from "./components/ui/skeleton";
 import { AuthProvider, useAuth } from "./context/AuthContext";
+import {
+  isSoundMuted,
+  playBadgeUnlockChime,
+  playLevelUpFanfare,
+  playXpChime,
+  setSoundMuted,
+} from "./utils/soundEffects";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
@@ -111,6 +131,16 @@ const SAMPLE_REPORT = {
       std_db: 1.9,
       status: "consistent",
     },
+    pitch_expressiveness: {
+      available: true,
+      expressiveness_score: 74.5,
+      mean_pitch_hz: 162.4,
+      pitch_std_hz: 24.2,
+      pitch_range_hz: 84.0,
+      pitch_cv: 0.149,
+      is_monotone: false,
+      status: "expressive",
+    },
     clarity: {
       score: 77.6,
       max_score: 100,
@@ -171,7 +201,14 @@ function DashboardShell({ isDark, onToggleTheme }) {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const activeTab = location.pathname === "/history" ? "history" : "record";
+  const activeTab =
+    location.pathname === "/history"
+      ? "history"
+      : location.pathname === "/drills"
+      ? "drills"
+      : location.pathname === "/games"
+      ? "games"
+      : "record";
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [status, setStatus] = useState("checking");
@@ -179,13 +216,33 @@ function DashboardShell({ isDark, onToggleTheme }) {
   const [analysisResult, setAnalysisResult] = useState(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
 
-  // Practice mode state
+  // Gamification & sound preference state
+  const [gamification, setGamification] = useState(null);
+  const [levelUpEvent, setLevelUpEvent] = useState(null);
+  const [isMuted, setIsMuted] = useState(isSoundMuted);
+
+  const toggleMute = () => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      setSoundMuted(next);
+      return next;
+    });
+  };
+
+  // Browser session audio playback state (kept in memory only, never persisted)
+  const audioElementRef = useRef(null);
+  const [sessionAudioUrl, setSessionAudioUrl] = useState("");
+  const [activeAudioTime, setActiveAudioTime] = useState(0);
+
+  // Practice & Script mode state
   const [practiceMode, setPracticeMode] = useState("free");
   const [practiceDuration, setPracticeDuration] = useState(1);
   const [practiceTopic, setPracticeTopic] = useState(null);
   const [practiceFeedback, setPracticeFeedback] = useState(null);
   const [practiceEvalLoading, setPracticeEvalLoading] = useState(false);
   const [practiceEvalError, setPracticeEvalError] = useState("");
+  const [scriptText, setScriptText] = useState("");
+  const [scriptDiffResult, setScriptDiffResult] = useState(null);
 
   const checkBackendHealth = useCallback(async () => {
     setStatus("checking");
@@ -221,14 +278,28 @@ function DashboardShell({ isDark, onToggleTheme }) {
     }
   }, []);
 
+  const fetchGamification = useCallback(async () => {
+    try {
+      const response = await authFetch("/gamification");
+      const data = await response.json().catch(() => null);
+      if (response.ok && data) {
+        setGamification(data);
+      }
+    } catch {
+      // Non-blocking background HUD refresh
+    }
+  }, [authFetch]);
+
   useEffect(() => {
     checkBackendHealth();
-  }, [checkBackendHealth]);
+    fetchGamification();
+  }, [checkBackendHealth, fetchGamification]);
 
   const evaluatePracticeAnswer = useCallback(
     async (reportData, topicOverride = practiceTopic) => {
       if (
         practiceMode === "free" ||
+        practiceMode === "script" ||
         !topicOverride?.topic ||
         !reportData?.transcript?.text
       ) {
@@ -274,9 +345,53 @@ function DashboardShell({ isDark, onToggleTheme }) {
     [authFetch, practiceMode, practiceDuration, practiceTopic]
   );
 
+  const runScriptComparison = useCallback(
+    async (script, transcriptText) => {
+      if (!script.trim() || !transcriptText?.trim()) return;
+      try {
+        const response = await authFetch("/analyze/script-diff", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            script: script.trim(),
+            transcript: transcriptText.trim(),
+          }),
+        });
+        const data = await response.json().catch(() => null);
+        if (response.ok && data) {
+          setScriptDiffResult(data);
+        }
+      } catch {
+        // User can retry directly inside ScriptComparisonCard
+      }
+    },
+    [authFetch]
+  );
+
   const handleAnalysisComplete = (data) => {
     setAnalysisResult(data);
-    if (practiceMode !== "free" && practiceTopic?.topic) {
+    setScriptDiffResult(null);
+    if (data?.leveled_up) {
+      playLevelUpFanfare();
+      setLevelUpEvent({
+        previousLevel: data.previous_level,
+        newLevel: data.new_level,
+        xpEarned: data.xp_earned,
+        xpInfo: data.xp_info,
+      });
+    } else if (data?.newly_unlocked_badges?.length > 0) {
+      playBadgeUnlockChime();
+    } else if (data?.xp_earned > 0) {
+      playXpChime();
+    }
+    fetchGamification();
+    if (practiceMode === "script" && scriptText.trim()) {
+      runScriptComparison(scriptText, data.transcript?.text || "");
+    } else if (
+      practiceMode !== "free" &&
+      practiceMode !== "script" &&
+      practiceTopic?.topic
+    ) {
       evaluatePracticeAnswer(data, practiceTopic);
     }
   };
@@ -285,6 +400,8 @@ function DashboardShell({ isDark, onToggleTheme }) {
     setAnalysisResult(null);
     setPracticeFeedback(null);
     setPracticeEvalError("");
+    setScriptDiffResult(null);
+    setActiveAudioTime(0);
   };
 
   const handleModeChange = (nextMode) => {
@@ -292,6 +409,7 @@ function DashboardShell({ isDark, onToggleTheme }) {
     setPracticeTopic(null);
     setPracticeFeedback(null);
     setPracticeEvalError("");
+    setScriptDiffResult(null);
   };
 
   const handleDurationChange = (mins) => {
@@ -303,14 +421,28 @@ function DashboardShell({ isDark, onToggleTheme }) {
 
   const handleLoadSampleReport = () => {
     setAnalysisResult(SAMPLE_REPORT);
-    if (practiceMode !== "free" && practiceTopic?.topic) {
+    setScriptDiffResult(null);
+    if (
+      practiceMode !== "free" &&
+      practiceMode !== "script" &&
+      practiceTopic?.topic
+    ) {
       evaluatePracticeAnswer(SAMPLE_REPORT, practiceTopic);
     }
     return SAMPLE_REPORT;
   };
 
+  const handleWordClick = useCallback((timestampSeconds) => {
+    const audioEl = audioElementRef.current;
+    if (!audioEl) return;
+    audioEl.currentTime = Math.max(0, Number(timestampSeconds) || 0);
+    audioEl.play().catch(() => {});
+  }, []);
+
   const recorderMaxSeconds =
-    practiceMode === "free" ? 180 : practiceDuration * 60;
+    practiceMode === "free" || practiceMode === "script"
+      ? 180
+      : practiceDuration * 60;
 
   const statusStyles = {
     checking: {
@@ -342,6 +474,20 @@ function DashboardShell({ isDark, onToggleTheme }) {
       label: "Practice Studio",
       subtitle: "Record & AI Coach",
       icon: Mic,
+    },
+    {
+      id: "drills",
+      path: "/drills",
+      label: "Daily Drills",
+      subtitle: "Twisters & Warm-ups",
+      icon: Dumbbell,
+    },
+    {
+      id: "games",
+      path: "/games",
+      label: "Speech Games",
+      subtitle: "Timed Live Challenges",
+      icon: Gamepad2,
     },
     {
       id: "history",
@@ -431,6 +577,46 @@ function DashboardShell({ isDark, onToggleTheme }) {
           })}
         </nav>
 
+        {/* Level, XP Progress & Streak Flame */}
+        {gamification?.xp_info && (
+          <div className="rounded-2xl border border-indigo-200/70 bg-gradient-to-br from-indigo-50/80 via-white to-teal-50/80 p-3.5 dark:border-indigo-900/50 dark:from-indigo-950/35 dark:via-slate-900/60 dark:to-teal-950/30">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                Lv {gamification.xp_info.level} · {gamification.xp_info.title}
+              </span>
+              {gamification.streak_flame && (
+                <span
+                  title={gamification.streak_flame.label}
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                    gamification.streak_flame.active
+                      ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                      : "bg-slate-200/80 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                  }`}
+                >
+                  <Flame
+                    className={`h-3 w-3 ${
+                      gamification.streak_flame.active
+                        ? "animate-pulse fill-amber-500 text-amber-500"
+                        : ""
+                    }`}
+                  />
+                  {gamification.streak_flame.current_streak}d
+                </span>
+              )}
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200/90 dark:bg-slate-800">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-teal-400 transition-all duration-500"
+                style={{ width: `${gamification.xp_info.progress_percent}%` }}
+              />
+            </div>
+            <div className="mt-1.5 flex justify-between text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+              <span>{gamification.xp_info.total_xp} XP</span>
+              <span>{gamification.xp_info.xp_needed_for_next} XP to next</span>
+            </div>
+          </div>
+        )}
+
         {/* Active Session Pill */}
         <div className="rounded-2xl border border-slate-200/80 bg-slate-50/90 p-3.5 dark:border-slate-800 dark:bg-slate-800/45">
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
@@ -470,23 +656,34 @@ function DashboardShell({ isDark, onToggleTheme }) {
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="flex w-full items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50/90 px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700/80"
-        >
-          <span className="flex items-center gap-2">
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200/80 bg-slate-50/90 px-2.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700/80"
+          >
             {isDark ? (
-              <Sun className="h-4 w-4 text-amber-400" />
+              <Sun className="h-3.5 w-3.5 text-amber-400" />
             ) : (
-              <Moon className="h-4 w-4 text-indigo-600" />
+              <Moon className="h-3.5 w-3.5 text-indigo-600" />
             )}
-            <span>{isDark ? "Light Mode" : "Dark Mode"}</span>
-          </span>
-          <span className="rounded-md bg-white px-1.5 py-0.5 text-[10px] text-slate-500 shadow-2xs dark:bg-slate-900 dark:text-slate-400">
-            {isDark ? "Dark" : "Light"}
-          </span>
-        </button>
+            <span>{isDark ? "Light" : "Dark"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleMute}
+            aria-label={isMuted ? "Unmute sound effects" : "Mute sound effects"}
+            className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200/80 bg-slate-50/90 px-2.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700/80"
+          >
+            {isMuted ? (
+              <VolumeX className="h-3.5 w-3.5 text-rose-500" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+            )}
+            <span>{isMuted ? "Muted" : "Sound"}</span>
+          </button>
+        </div>
 
         <div
           className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-medium ${currentStatus.badge}`}
@@ -575,6 +772,19 @@ function DashboardShell({ isDark, onToggleTheme }) {
 
             <button
               type="button"
+              onClick={toggleMute}
+              className="rounded-xl border border-slate-200 bg-slate-50 p-1.5 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              aria-label={isMuted ? "Unmute sound effects" : "Mute sound effects"}
+            >
+              {isMuted ? (
+                <VolumeX className="h-4 w-4 text-rose-500" />
+              ) : (
+                <Volume2 className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={onToggleTheme}
               className="rounded-xl border border-slate-200 bg-slate-50 p-1.5 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               aria-label="Toggle dark mode"
@@ -592,12 +802,22 @@ function DashboardShell({ isDark, onToggleTheme }) {
         <div className="hidden border-b border-slate-200/80 bg-white/75 px-8 py-4 backdrop-blur-md lg:flex lg:items-center lg:justify-between dark:border-slate-800/80 dark:bg-slate-900/55">
           <div>
             <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
-              {activeTab === "record" ? "Practice Studio" : "History & Goals"}
+              {activeTab === "record"
+                ? "Practice Studio"
+                : activeTab === "drills"
+                ? "Daily Drills"
+                : activeTab === "games"
+                ? "Speech Games"
+                : "History & Goals"}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {activeTab === "record"
                 ? "Record speech, see real-time waveform metrics, and coach with Gemini."
-                : "Track daily streaks, speaking goals, badges, and long-term trends."}
+                : activeTab === "drills"
+                ? "Warm up your voice with tongue twisters, breath pacing, and weakest-area drills."
+                : activeTab === "games"
+                ? "Play timed voice fluency challenges powered by the Live Speech Engine."
+                : "Track daily streaks, weekly progress, speaking goals, and unlocked badges."}
             </p>
           </div>
 
@@ -607,6 +827,20 @@ function DashboardShell({ isDark, onToggleTheme }) {
                 Signed in as <strong>{user.name}</strong>
               </span>
             )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={toggleMute}
+              aria-label={isMuted ? "Unmute sound effects" : "Mute sound effects"}
+              className="gap-1.5 rounded-full px-3"
+            >
+              {isMuted ? (
+                <VolumeX className="h-3.5 w-3.5 text-rose-500" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              )}
+              <span>{isMuted ? "Muted" : "Sound"}</span>
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -665,8 +899,10 @@ function DashboardShell({ isDark, onToggleTheme }) {
                   mode={practiceMode}
                   durationMinutes={practiceDuration}
                   topicData={practiceTopic}
+                  scriptText={scriptText}
                   onModeChange={handleModeChange}
                   onDurationChange={handleDurationChange}
+                  onScriptTextChange={setScriptText}
                   onTopicGenerated={(topic) => {
                     setPracticeTopic(topic);
                     setPracticeFeedback(null);
@@ -682,6 +918,9 @@ function DashboardShell({ isDark, onToggleTheme }) {
                   onAnalysisComplete={handleAnalysisComplete}
                   onResetReport={handleResetReport}
                   onAnalyzingChange={setIsAnalyzing}
+                  audioElementRef={audioElementRef}
+                  onSessionAudioChange={setSessionAudioUrl}
+                  onPlaybackTimeChange={setActiveAudioTime}
                 />
 
                 {analysisResult?.is_sample && (
@@ -732,11 +971,103 @@ function DashboardShell({ isDark, onToggleTheme }) {
                     />
                   )}
 
+                {analysisResult?.xp_earned > 0 && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    className="rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/90 via-white to-teal-50/90 p-4 shadow-sm dark:border-indigo-900/60 dark:from-indigo-950/45 dark:via-slate-900 dark:to-teal-950/35"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="bg-brand-gradient flex h-9 w-9 items-center justify-center rounded-xl text-white">
+                          <Zap className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <p className="text-sm font-extrabold text-slate-900 dark:text-white">
+                            +{analysisResult.xp_earned} XP Earned!
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {analysisResult.xp_info
+                              ? `Level ${analysisResult.xp_info.level} (${analysisResult.xp_info.total_xp} total XP)`
+                              : "Progress saved"}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(analysisResult.xp_reasons || []).map((r, i) => (
+                          <Badge key={i} variant="brand">
+                            {r.label} (+{r.xp})
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+
+                {analysisResult?.newly_unlocked_badges?.length > 0 && (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.9, y: -8 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    transition={{ type: "spring", stiffness: 280, damping: 20 }}
+                    className="rounded-2xl border border-teal-300/80 bg-gradient-to-r from-indigo-50/90 via-white to-teal-50/90 p-4 shadow-md dark:border-teal-800/60 dark:from-indigo-950/50 dark:via-slate-900 dark:to-teal-950/40"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <motion.div
+                          initial={{ rotate: -15, scale: 0.7 }}
+                          animate={{ rotate: [0, -8, 8, 0], scale: [1, 1.15, 1] }}
+                          transition={{ duration: 0.6 }}
+                          className="bg-brand-gradient flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white shadow-sm"
+                        >
+                          <Award className="h-5 w-5" />
+                        </motion.div>
+                        <div>
+                          <p className="text-sm font-extrabold text-slate-900 dark:text-white">
+                            New Badge{analysisResult.newly_unlocked_badges.length > 1 ? "s" : ""} Unlocked!
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-1.5">
+                            {analysisResult.newly_unlocked_badges.map((b) => (
+                              <span
+                                key={b.id}
+                                className="inline-flex items-center gap-1 rounded-full border border-teal-300 bg-teal-50 px-2.5 py-0.5 text-xs font-bold text-teal-800 dark:border-teal-700 dark:bg-teal-950/60 dark:text-teal-200"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                {b.title}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => navigate("/history")}
+                      >
+                        View Badges
+                      </Button>
+                    </div>
+                  </motion.div>
+                )}
+
                 {analysisResult && (
                   <AnalysisReport
                     result={analysisResult}
                     practiceFeedback={practiceFeedback}
                     isDark={isDark}
+                    hasSessionAudio={Boolean(
+                      sessionAudioUrl && !analysisResult?.is_sample
+                    )}
+                    activeAudioTime={activeAudioTime}
+                    onWordClick={handleWordClick}
+                  />
+                )}
+
+                {analysisResult && (
+                  <ScriptComparisonCard
+                    transcriptText={analysisResult.transcript?.text || ""}
+                    initialScript={practiceMode === "script" ? scriptText : ""}
+                    initialDiff={scriptDiffResult}
+                    backendConnected={status === "connected"}
                   />
                 )}
 
@@ -753,6 +1084,78 @@ function DashboardShell({ isDark, onToggleTheme }) {
                   result={analysisResult}
                   onLoadSampleReport={handleLoadSampleReport}
                 />
+
+                {/* Daily Challenges Strip */}
+                {gamification?.daily_challenges?.length > 0 && (
+                  <Card className="p-5">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Zap className="h-4 w-4 text-indigo-600 dark:text-teal-400" />
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                          Today&apos;s Daily Challenges
+                        </h3>
+                      </div>
+                      <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                        {
+                          gamification.daily_challenges.filter((c) => c.completed)
+                            .length
+                        }{" "}
+                        / {gamification.daily_challenges.length} completed
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                      {gamification.daily_challenges.map((ch) => (
+                        <div
+                          key={ch.id}
+                          className={`rounded-xl border p-3.5 transition ${
+                            ch.completed
+                              ? "border-teal-300/80 bg-teal-50/60 dark:border-teal-800/60 dark:bg-teal-950/25"
+                              : "border-slate-200/80 bg-slate-50/80 dark:border-slate-800 dark:bg-slate-800/45"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-900 dark:text-white">
+                              {ch.title}
+                            </span>
+                            <Badge variant={ch.completed ? "teal" : "indigo"}>
+                              {ch.completed ? (
+                                <>
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Done
+                                </>
+                              ) : (
+                                `+${ch.xp_reward} XP`
+                              )}
+                            </Badge>
+                          </div>
+                          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                            {ch.description}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </Card>
+                )}
+              </motion.div>
+            ) : activeTab === "drills" ? (
+              <motion.div
+                key="drills-tab"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.25 }}
+              >
+                <DrillsPage backendConnected={status === "connected"} />
+              </motion.div>
+            ) : activeTab === "games" ? (
+              <motion.div
+                key="games-tab"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.25 }}
+              >
+                <GamesPage backendConnected={status === "connected"} />
               </motion.div>
             ) : (
               <motion.div
@@ -772,6 +1175,12 @@ function DashboardShell({ isDark, onToggleTheme }) {
           </AnimatePresence>
         </main>
 
+        {/* Level-Up Celebration Modal */}
+        <LevelUpModal
+          levelUpEvent={levelUpEvent}
+          onClose={() => setLevelUpEvent(null)}
+        />
+
         {/* Mobile Bottom Tab Navigation */}
         <nav className="fixed inset-x-0 bottom-0 z-20 flex border-t border-slate-200/85 bg-white/95 backdrop-blur-md lg:hidden dark:border-slate-800 dark:bg-slate-900/95">
           {navItems.map((item) => {
@@ -789,7 +1198,15 @@ function DashboardShell({ isDark, onToggleTheme }) {
                 }`}
               >
                 <Icon className="h-5 w-5" />
-                <span>{item.id === "record" ? "Studio" : "History"}</span>
+                <span>
+                  {item.id === "record"
+                    ? "Studio"
+                    : item.id === "drills"
+                    ? "Drills"
+                    : item.id === "games"
+                    ? "Games"
+                    : "History"}
+                </span>
               </button>
             );
           })}
@@ -822,6 +1239,22 @@ export default function App() {
           />
           <Route
             path="/"
+            element={
+              <ProtectedRoute>
+                <DashboardShell isDark={isDark} onToggleTheme={toggleTheme} />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/drills"
+            element={
+              <ProtectedRoute>
+                <DashboardShell isDark={isDark} onToggleTheme={toggleTheme} />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/games"
             element={
               <ProtectedRoute>
                 <DashboardShell isDark={isDark} onToggleTheme={toggleTheme} />

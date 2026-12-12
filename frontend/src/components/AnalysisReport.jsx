@@ -2,11 +2,13 @@ import { animate, motion } from "framer-motion";
 import { jsPDF } from "jspdf";
 import {
   Activity,
+  AudioWaveform,
   Download,
   FileText,
   Gauge,
   Lightbulb,
   MessageSquareWarning,
+  Play,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
@@ -46,6 +48,19 @@ function getClarityVariant(rating) {
       return "warning";
     default:
       return "danger";
+  }
+}
+
+function getExpressivenessBadge(status) {
+  switch (status) {
+    case "expressive":
+      return { label: "Expressive", variant: "teal" };
+    case "moderate":
+      return { label: "Moderate Variety", variant: "indigo" };
+    case "monotone":
+      return { label: "Monotone Detected", variant: "warning" };
+    default:
+      return { label: "Unavailable", variant: "default" };
   }
 }
 
@@ -190,6 +205,13 @@ function generateImprovementTips(analysis) {
     );
   }
 
+  const pitch = analysis.pitch_expressiveness;
+  if (pitch?.available && pitch.is_monotone) {
+    tips.push(
+      `Vary your vocal pitch more — your expressiveness score was ${pitch.expressiveness_score}/100 (monotone). Emphasize key nouns and raise pitch slightly at the start of new ideas.`
+    );
+  }
+
   const fallbackTips = [
     `Great pacing (${pace.wpm} WPM)! Keep practicing in the 130-160 WPM sweet spot so your delivery feels natural and easy to follow.`,
     "Record a second 30-second take on the same topic and compare your clarity score to see quick progress.",
@@ -296,6 +318,12 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
       `Volume Consistency: ${volume.consistency_score}% (${volume.status})`
     );
   }
+  const pitch = analysis.pitch_expressiveness;
+  if (pitch?.available && pitch.expressiveness_score !== null) {
+    addParagraph(
+      `Vocal Expressiveness (Pitch): ${pitch.expressiveness_score} / 100 (${pitch.status})`
+    );
+  }
 
   addHeading("3 Simple Tips to Improve");
   tips.forEach((tip, idx) => {
@@ -325,12 +353,23 @@ export default function AnalysisReport({
   result,
   practiceFeedback = null,
   isDark = false,
+  hasSessionAudio = false,
+  activeAudioTime = null,
+  onWordClick = null,
 }) {
   if (!result || !result.analysis) return null;
 
   const { transcript, analysis } = result;
-  const { pace, fillers, pauses, volume_consistency: volume, clarity } = analysis;
+  const {
+    pace,
+    fillers,
+    pauses,
+    volume_consistency: volume,
+    pitch_expressiveness: pitch,
+    clarity,
+  } = analysis;
   const paceBadge = getPaceBadge(pace.status);
+  const pitchBadge = getExpressivenessBadge(pitch?.status);
   const breakdown = clarity.breakdown || {};
 
   const chartData = [
@@ -459,6 +498,50 @@ export default function AnalysisReport({
         </Card>
       </section>
 
+      {/* Expressiveness (Pitch Variation & Monotone Detection) */}
+      {pitch?.available && pitch.expressiveness_score !== null && (
+        <Card className="p-5 transition-transform duration-200 hover:-translate-y-0.5">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <AudioWaveform className="h-3.5 w-3.5 text-indigo-600 dark:text-teal-400" />
+                  Vocal Expressiveness (Pitch)
+                </span>
+                <Badge variant={pitchBadge.variant}>{pitchBadge.label}</Badge>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {pitch.is_monotone
+                  ? "Your pitch stayed fairly flat. Varying your tone helps keep listeners engaged."
+                  : "Great vocal pitch variety detected across your sentences."}
+                {pitch.mean_pitch_hz !== null
+                  ? ` Mean pitch ${pitch.mean_pitch_hz} Hz · Range ${pitch.pitch_range_hz} Hz.`
+                  : ""}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-4">
+              <div className="w-36 space-y-1">
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-700 ${
+                      pitch.is_monotone
+                        ? "bg-amber-500"
+                        : "bg-gradient-to-r from-indigo-600 to-teal-400"
+                    }`}
+                    style={{ width: `${pitch.expressiveness_score}%` }}
+                  />
+                </div>
+              </div>
+              <p className="text-2xl font-extrabold text-slate-900 tabular-nums dark:text-white">
+                {pitch.expressiveness_score}
+                <span className="text-xs font-semibold text-slate-400"> / 100</span>
+              </p>
+            </div>
+          </div>
+        </Card>
+      )}
+
       {/* Recharts Breakdown + 3 Simple Tips Split */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <Card className="p-5 sm:p-6 lg:col-span-7">
@@ -523,14 +606,73 @@ export default function AnalysisReport({
         </Card>
       </section>
 
-      {/* Transcript with Highlighted Fillers */}
+      {/* Expressiveness (Pitch Variation & Monotone Detection) */}
+      {pitch?.available && pitch.expressiveness_score !== null && (
+        <Card className="p-5 transition-transform duration-200 hover:-translate-y-0.5">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <AudioWaveform className="h-3.5 w-3.5 text-indigo-600 dark:text-teal-400" />
+                  Vocal Expressiveness (Pitch)
+                </span>
+                <Badge variant={pitchBadge.variant}>{pitchBadge.label}</Badge>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {pitch.is_monotone
+                  ? "Your pitch stayed fairly flat. Varying your tone helps keep listeners engaged."
+                  : "Great vocal pitch variety detected across your sentences."}
+                {pitch.mean_pitch_hz !== null
+                  ? ` Mean pitch ${pitch.mean_pitch_hz} Hz · Range ${pitch.pitch_range_hz} Hz.`
+                  : ""}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-4">
+              <div className="w-36 space-y-1">
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-700 ${
+                      pitch.is_monotone
+                        ? "bg-amber-500"
+                        : "bg-gradient-to-r from-indigo-600 to-teal-400"
+                    }`}
+                    style={{ width: `${pitch.expressiveness_score}%` }}
+                  />
+                </div>
+              </div>
+              <p className="text-2xl font-extrabold text-slate-900 tabular-nums dark:text-white">
+                {pitch.expressiveness_score}
+                <span className="text-xs font-semibold text-slate-400"> / 100</span>
+              </p>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* Transcript with Highlighted Fillers & Clickable Word Timestamps */}
       <Card className="p-5 sm:p-6">
         <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <FileText className="h-4 w-4 text-indigo-600 dark:text-teal-400" />
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
               Transcript
             </h3>
+            {transcript?.language && (
+              <Badge variant="default" className="uppercase">
+                {transcript.language}
+              </Badge>
+            )}
+            {hasSessionAudio ? (
+              <Badge variant="brand">
+                <Play className="h-3 w-3 fill-current" />
+                Click any word to play from timestamp
+              </Badge>
+            ) : (
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                Record or upload audio in this session to jump by word
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -555,24 +697,55 @@ export default function AnalysisReport({
                 fillers.items || []
               );
               const text = (wordObj.word || "").trim();
+              const wStart = Number(wordObj.start ?? 0);
+              const wEnd = Number(wordObj.end ?? wStart);
+              const isPlayingHere =
+                hasSessionAudio &&
+                activeAudioTime !== null &&
+                activeAudioTime > 0 &&
+                activeAudioTime >= wStart &&
+                activeAudioTime <= wEnd + 0.08;
 
-              if (!matchedFiller) {
-                return <span key={`${idx}-${wordObj.start}`}>{text} </span>;
+              const baseWordStyle = matchedFiller
+                ? matchedFiller.possible_filler
+                  ? "bg-amber-100 text-amber-900 border-b-2 border-amber-400 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-500"
+                  : "bg-rose-100 text-rose-800 border-b-2 border-rose-400 dark:bg-rose-950/70 dark:text-rose-200 dark:border-rose-500"
+                : "";
+
+              const activeHighlight = isPlayingHere
+                ? "ring-2 ring-indigo-500 bg-indigo-100/90 text-indigo-950 dark:ring-teal-400 dark:bg-teal-950/80 dark:text-teal-100"
+                : "";
+
+              if (hasSessionAudio && onWordClick) {
+                return (
+                  <span key={`${idx}-${wStart}`}>
+                    <button
+                      type="button"
+                      onClick={() => onWordClick(wStart)}
+                      title={`Play from ${wStart.toFixed(2)}s`}
+                      className={`inline rounded-sm px-1 py-0.5 font-normal transition hover:bg-indigo-100/80 hover:text-indigo-900 dark:hover:bg-teal-950/60 dark:hover:text-teal-200 ${
+                        matchedFiller ? "font-medium" : ""
+                      } ${baseWordStyle} ${activeHighlight}`}
+                    >
+                      {text}
+                    </button>{" "}
+                  </span>
+                );
               }
 
-              const badgeStyle = matchedFiller.possible_filler
-                ? "bg-amber-100 text-amber-900 border-b-2 border-amber-400 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-500"
-                : "bg-rose-100 text-rose-800 border-b-2 border-rose-400 dark:bg-rose-950/70 dark:text-rose-200 dark:border-rose-500";
+              if (!matchedFiller) {
+                return <span key={`${idx}-${wStart}`}>{text} </span>;
+              }
 
               return (
-                <span key={`${idx}-${wordObj.start}`}>
+                <span key={`${idx}-${wStart}`}>
                   <mark
                     title={
                       matchedFiller.possible_filler
                         ? `Possible filler at ${matchedFiller.timestamp}s`
                         : `Filler at ${matchedFiller.timestamp}s`
                     }
-                    className={`rounded-sm px-1 py-0.5 font-medium ${badgeStyle}`}
+                    className={`rounded-sm px-1 py-0.5 font-medium ${baseWordStyle}`}
                   >
                     {text}
                   </mark>{" "}
@@ -586,18 +759,37 @@ export default function AnalysisReport({
 
         {fillers.items && fillers.items.length > 0 && (
           <div className="mt-4 flex flex-wrap gap-2">
-            {fillers.items.map((item, idx) => (
-              <Badge
-                key={`${item.word}-${item.timestamp}-${idx}`}
-                variant={item.possible_filler ? "warning" : "danger"}
-              >
-                <span>
-                  &ldquo;{item.word}&rdquo;
-                  {item.possible_filler ? " (possible)" : ""}
-                </span>
-                <span className="opacity-75">@ {item.timestamp}s</span>
-              </Badge>
-            ))}
+            {fillers.items.map((item, idx) =>
+              hasSessionAudio && onWordClick ? (
+                <button
+                  key={`${item.word}-${item.timestamp}-${idx}`}
+                  type="button"
+                  onClick={() => onWordClick(Number(item.start ?? item.timestamp ?? 0))}
+                  title={`Jump to ${item.timestamp}s`}
+                  className="transition hover:scale-[1.03]"
+                >
+                  <Badge variant={item.possible_filler ? "warning" : "danger"}>
+                    <Play className="h-2.5 w-2.5 fill-current" />
+                    <span>
+                      &ldquo;{item.word}&rdquo;
+                      {item.possible_filler ? " (possible)" : ""}
+                    </span>
+                    <span className="opacity-75">@ {item.timestamp}s</span>
+                  </Badge>
+                </button>
+              ) : (
+                <Badge
+                  key={`${item.word}-${item.timestamp}-${idx}`}
+                  variant={item.possible_filler ? "warning" : "danger"}
+                >
+                  <span>
+                    &ldquo;{item.word}&rdquo;
+                    {item.possible_filler ? " (possible)" : ""}
+                  </span>
+                  <span className="opacity-75">@ {item.timestamp}s</span>
+                </Badge>
+              )
+            )}
           </div>
         )}
       </Card>

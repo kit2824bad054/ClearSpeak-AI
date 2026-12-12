@@ -8,13 +8,19 @@ import numpy as np
 import soundfile as sf
 
 from analyzer import (
+    analyze_pitch_expressiveness,
     analyze_speech,
     analyze_speech_json,
     analyze_volume_consistency,
     calculate_wpm,
+    compare_attempts,
+    compare_script,
     detect_fillers,
     detect_pauses,
 )
+import database
+import main
+from fastapi import HTTPException
 
 
 def _make_words(word_list: list[str], step: float = 0.4, gap: float = 0.05) -> list[dict]:
@@ -229,9 +235,162 @@ class TestClarityScoreAndJsonOutput(unittest.TestCase):
         self.assertIn("fillers", parsed)
         self.assertIn("pauses", parsed)
         self.assertIn("volume_consistency", parsed)
+        self.assertIn("pitch_expressiveness", parsed)
         self.assertIn("clarity", parsed)
         self.assertEqual(parsed["fillers"]["possible_count"], 1)
         self.assertTrue(parsed["fillers"]["items"][0]["possible_filler"])
+
+
+class TestPitchExpressiveness(unittest.TestCase):
+    def test_constant_pitch_detected_as_monotone(self):
+        sr = 16000
+        flat_tone = _make_sine_wave(duration_sec=2.0, sr=sr, amplitude=0.45, freq=180.0)
+        pitch = analyze_pitch_expressiveness(audio_data=(flat_tone, sr))
+
+        self.assertTrue(pitch["available"])
+        self.assertTrue(pitch["is_monotone"])
+        self.assertEqual(pitch["status"], "monotone")
+        self.assertLess(pitch["expressiveness_score"], 35.0)
+        self.assertAlmostEqual(pitch["mean_pitch_hz"], 180.0, delta=10.0)
+
+    def test_varied_pitch_scores_high_expressiveness(self):
+        sr = 16000
+        varied = np.concatenate(
+            [
+                _make_sine_wave(duration_sec=0.5, sr=sr, amplitude=0.45, freq=120.0),
+                _make_sine_wave(duration_sec=0.5, sr=sr, amplitude=0.45, freq=185.0),
+                _make_sine_wave(duration_sec=0.5, sr=sr, amplitude=0.45, freq=250.0),
+                _make_sine_wave(duration_sec=0.5, sr=sr, amplitude=0.45, freq=150.0),
+                _make_sine_wave(duration_sec=0.5, sr=sr, amplitude=0.45, freq=270.0),
+            ]
+        )
+        pitch = analyze_pitch_expressiveness(audio_data=(varied, sr))
+
+        self.assertTrue(pitch["available"])
+        self.assertFalse(pitch["is_monotone"])
+        self.assertEqual(pitch["status"], "expressive")
+        self.assertGreaterEqual(pitch["expressiveness_score"], 65.0)
+        self.assertLessEqual(pitch["expressiveness_score"], 100.0)
+        self.assertGreater(pitch["pitch_range_hz"], 80.0)
+
+    def test_silent_and_no_audio_pitch_handled_cleanly(self):
+        sr = 16000
+        silent = np.zeros(sr, dtype=np.float32)
+        silent_pitch = analyze_pitch_expressiveness(audio_data=(silent, sr))
+        self.assertTrue(silent_pitch["available"])
+        self.assertEqual(silent_pitch["status"], "silent")
+        self.assertEqual(silent_pitch["expressiveness_score"], 0.0)
+
+        no_audio = analyze_pitch_expressiveness()
+        self.assertFalse(no_audio["available"])
+        self.assertEqual(no_audio["status"], "no_audio")
+
+
+class TestCompareAttempts(unittest.TestCase):
+    def test_compare_attempts_computes_improvement_percentages(self):
+        attempt_a = {
+            "id": 1,
+            "created_at": "2026-12-10T10:00:00+00:00",
+            "clarity_score": 60.0,
+            "wpm": 100.0,
+            "filler_count": 8,
+            "analysis": {
+                "pace": {"wpm": 100.0},
+                "fillers": {"total_count": 8},
+                "pauses": {"count": 4},
+                "clarity": {"score": 60.0},
+                "pitch_expressiveness": {"available": True, "expressiveness_score": 40.0},
+            },
+        }
+        attempt_b = {
+            "id": 2,
+            "created_at": "2026-12-11T10:00:00+00:00",
+            "clarity_score": 80.0,
+            "wpm": 145.0,
+            "filler_count": 2,
+            "analysis": {
+                "pace": {"wpm": 145.0},
+                "fillers": {"total_count": 2},
+                "pauses": {"count": 1},
+                "clarity": {"score": 80.0},
+                "pitch_expressiveness": {"available": True, "expressiveness_score": 80.0},
+            },
+        }
+
+        diff = compare_attempts(attempt_a, attempt_b)
+        metrics = diff["metrics"]
+
+        self.assertEqual(metrics["clarity_score"]["improvement_percent"], 33.3)
+        self.assertTrue(metrics["clarity_score"]["improved"])
+        self.assertEqual(metrics["filler_count"]["improvement_percent"], 75.0)
+        self.assertTrue(metrics["filler_count"]["improved"])
+        self.assertEqual(metrics["pause_count"]["improvement_percent"], 75.0)
+        self.assertEqual(metrics["wpm"]["improvement_percent"], 100.0)
+        self.assertTrue(metrics["wpm"]["improved"])
+        self.assertEqual(metrics["expressiveness_score"]["improvement_percent"], 100.0)
+        self.assertTrue(metrics["expressiveness_score"]["improved"])
+
+    def test_history_compare_endpoint_enforces_user_ownership(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "cmp.db"
+            a1 = database.save_attempt(
+                "First",
+                analyze_speech({"segments": [], "duration": 0.0}),
+                user_id=1,
+                db_path=db_path,
+            )
+            a2 = database.save_attempt(
+                "Second",
+                analyze_speech({"segments": [], "duration": 0.0}),
+                user_id=2,
+                db_path=db_path,
+            )
+            user1 = {"id": 1, "name": "U1", "email": "u1@example.com"}
+
+            with unittest.mock.patch.object(database, "get_db_path", return_value=db_path):
+                with self.assertRaises(HTTPException) as ctx:
+                    main.compare_history_attempts(
+                        baseline_id=a1["id"],
+                        current_id=a2["id"],
+                        current_user=user1,
+                    )
+                self.assertEqual(ctx.exception.status_code, 404)
+
+
+class TestScriptComparison(unittest.TestCase):
+    def test_exact_match_scores_100_percent(self):
+        res = compare_script(
+            "Hello team, welcome to ClearSpeak AI.",
+            "Hello team welcome to ClearSpeak AI",
+        )
+        self.assertEqual(res["accuracy_percent"], 100.0)
+        self.assertEqual(res["missed_count"], 0)
+        self.assertEqual(res["added_count"], 0)
+        self.assertEqual(res["changed_count"], 0)
+
+    def test_detects_missed_added_and_changed_words(self):
+        script = "Hello team today we launch ClearSpeak"
+        spoken = "Hello friends today um we quickly launch"
+        res = compare_script(script, spoken)
+
+        self.assertEqual(res["missed_words"], ["ClearSpeak"])
+        self.assertEqual(res["added_words"], ["um", "quickly"])
+        self.assertEqual(
+            res["changed_words"], [{"expected": "team", "actual": "friends"}]
+        )
+        self.assertEqual(res["matched_count"], 4)
+        self.assertLess(res["accuracy_percent"], 100.0)
+
+    def test_script_diff_endpoint_returns_comparison_json(self):
+        payload = main.ScriptDiffRequest(
+            script="We build reliable voice tools",
+            transcript="We build um reliable tools",
+        )
+        user = {"id": 1, "name": "Test", "email": "test@example.com"}
+        out = main.analyze_script_diff(payload, current_user=user)
+        self.assertEqual(out["missed_words"], ["voice"])
+        self.assertEqual(out["added_words"], ["um"])
+        self.assertEqual(out["changed_words"], [])
 
 
 if __name__ == "__main__":

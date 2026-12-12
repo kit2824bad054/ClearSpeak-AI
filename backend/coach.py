@@ -348,3 +348,206 @@ def evaluate_practice_answer(
         "structure_feedback": str(parsed.get("structure_feedback") or "").strip(),
         "improved_version": improved,
     }
+
+
+def suggest_word_and_sentence_upgrades(
+    transcript: str,
+    fillers: dict[str, Any] | None = None,
+    clarity_score: float = 0.0,
+    pace_wpm: float = 0.0,
+) -> dict[str, Any]:
+    """Suggest stronger word replacements and rewrite one weak sentence without inventing facts."""
+    cleaned_transcript = (transcript or "").strip()
+    if not cleaned_transcript:
+        raise ValueError("Transcript cannot be empty.")
+
+    system_instruction = (
+        "You are ClearSpeak Coach helping a speaker upgrade their wording in simple English.\n"
+        "STRICT ANTI-HALLUCINATION RULES:\n"
+        "- Quote ONLY exact repeated/weak words or phrases and ONE weak/unclear sentence that ACTUALLY appear in ORIGINAL TRANSCRIPT.\n"
+        "- Keep the speaker's exact meaning, facts, names, projects, numbers, and personal context.\n"
+        "- NEVER invent any event, company, metric, skill, outcome, or detail the user did not say.\n"
+        "- If a sentence has no major issues, pick the wordiest sentence and tighten it without adding facts.\n\n"
+        "Return ONLY valid JSON with these exact keys:\n"
+        '- "word_replacements": array of 1 to 5 objects, each with:\n'
+        '    - "before": exact weak, vague, or repeated word/phrase from ORIGINAL TRANSCRIPT\n'
+        '    - "after": stronger, clearer replacement word/phrase preserving exact meaning\n'
+        '    - "reason": brief 1-sentence reason (e.g., repeated 3 times or vague phrasing)\n'
+        '- "sentence_rewrite": object with:\n'
+        '    - "before": one exact weak, filler-heavy, or unclear sentence from ORIGINAL TRANSCRIPT\n'
+        '    - "after": clearer rewrite using ONLY what the user already said\n'
+        '    - "reason": brief 1-sentence reason why the rewrite is clearer'
+    )
+
+    filler_total = (fillers or {}).get("total_count", 0)
+    user_prompt = (
+        f"Delivery Context: {pace_wpm} WPM, {filler_total} fillers, clarity {clarity_score}/100.\n"
+        f'ORIGINAL TRANSCRIPT:\n"{cleaned_transcript}"'
+    )
+
+    raw = _call_gemini(
+        contents=user_prompt,
+        system_instruction=system_instruction,
+        temperature=0.3,
+        response_mime_type="application/json",
+    )
+    parsed = _parse_json_response(raw)
+
+    raw_replacements = parsed.get("word_replacements") or []
+    word_replacements: list[dict[str, str]] = []
+    if isinstance(raw_replacements, list):
+        for item in raw_replacements[:5]:
+            if not isinstance(item, dict):
+                continue
+            before = str(item.get("before") or "").strip()
+            after = str(item.get("after") or "").strip()
+            reason = str(item.get("reason") or "").strip()
+            if before and after:
+                word_replacements.append(
+                    {
+                        "before": before,
+                        "after": after,
+                        "reason": reason or "More specific and confident wording.",
+                    }
+                )
+
+    raw_rewrite = parsed.get("sentence_rewrite")
+    sentence_rewrite: dict[str, str] | None = None
+    if isinstance(raw_rewrite, dict):
+        rw_before = str(raw_rewrite.get("before") or "").strip()
+        rw_after = str(raw_rewrite.get("after") or "").strip()
+        rw_reason = str(raw_rewrite.get("reason") or "").strip()
+        if rw_before and rw_after:
+            sentence_rewrite = {
+                "before": rw_before,
+                "after": rw_after,
+                "reason": rw_reason or "Tighter phrasing without fillers.",
+            }
+
+    if not word_replacements and sentence_rewrite is None:
+        raise CoachAPIError(
+            "AI coach could not generate word or sentence suggestions. Please try again."
+        )
+
+    return {
+        "word_replacements": word_replacements,
+        "sentence_rewrite": sentence_rewrite,
+    }
+
+
+DEBATE_TOPICS = [
+    "Should college homework be optional?",
+    "Is remote learning better than in-person classes?",
+    "Should smartphones be banned during lectures?",
+    "Should public transport be free for students?",
+    "Are video games helpful for developing teamwork and logic?",
+    "Should final exams be replaced by hands-on projects?",
+]
+
+
+def _trim_to_max_words(text: str, max_words: int) -> str:
+    """Keep Gemini response text strictly below max_words."""
+    words = str(text or "").split()
+    if len(words) <= max_words:
+        return " ".join(words)
+    trimmed = " ".join(words[:max_words]).rstrip(",;:")
+    if not trimmed.endswith((".", "!", "?")):
+        trimmed += "..."
+    return trimmed
+
+
+def generate_debate_argument(topic: str | None = None) -> dict[str, Any]:
+    """Generate a simple debate topic and a <80-word opening argument from Gemini."""
+    import random
+
+    chosen_topic = (topic or "").strip() or random.choice(DEBATE_TOPICS)
+    system_instruction = (
+        "You are a friendly debate opponent for students.\n"
+        "Give a clear, punchy opening argument on the given simple topic in simple English.\n"
+        "STRICT WORD LIMIT: ai_argument MUST be under 65 words (never exceed 75 words).\n"
+        "Return ONLY valid JSON with keys:\n"
+        '- "topic": the debate topic string\n'
+        '- "ai_stance": short stance label ("For" or "Against")\n'
+        '- "user_stance": opposite stance label ("Against" or "For")\n'
+        '- "ai_argument": your short opening argument (strictly under 65 words)'
+    )
+
+    raw = _call_gemini(
+        contents=f'Topic: "{chosen_topic}"\nPick either For or Against and write a short opening argument.',
+        system_instruction=system_instruction,
+        temperature=0.7,
+        response_mime_type="application/json",
+    )
+    parsed = _parse_json_response(raw)
+
+    ai_argument = _trim_to_max_words(parsed.get("ai_argument") or "", 75)
+    if not ai_argument:
+        raise CoachAPIError("AI coach could not generate a debate argument. Please try again.")
+
+    ai_stance = str(parsed.get("ai_stance") or "For").strip()
+    user_stance = str(parsed.get("user_stance") or ("Against" if ai_stance.lower() == "for" else "For")).strip()
+
+    return {
+        "topic": str(parsed.get("topic") or chosen_topic).strip(),
+        "ai_stance": ai_stance,
+        "user_stance": user_stance,
+        "ai_argument": ai_argument,
+        "word_count": len(ai_argument.split()),
+    }
+
+
+def score_debate_rebuttal(
+    topic: str,
+    ai_argument: str,
+    user_transcript: str,
+) -> dict[str, Any]:
+    """Score the user's 30s spoken debate rebuttal on structure, clarity & persuasiveness (<80 words total)."""
+    cleaned_transcript = (user_transcript or "").strip()
+    if not cleaned_transcript:
+        raise ValueError("User rebuttal transcript cannot be empty.")
+
+    system_instruction = (
+        "You are a supportive debate judge scoring a student's 30-second spoken rebuttal.\n"
+        "STRICT RULES:\n"
+        "- Judge ONLY what the student actually said in USER REBUTTAL; never invent claims or facts.\n"
+        "- Keep feedback + tip combined STRICTLY under 75 words total.\n"
+        "Return ONLY valid JSON with keys:\n"
+        '- "structure_score": integer 1 to 10\n'
+        '- "clarity_score": integer 1 to 10\n'
+        '- "persuasiveness_score": integer 1 to 10\n'
+        '- "feedback": 1-2 short sentences (under 45 words) summarizing strengths/gaps\n'
+        '- "tip": 1 short actionable tip (under 25 words) to win the next round'
+    )
+
+    prompt = (
+        f'Topic: "{topic.strip()}"\n'
+        f'AI Opening Argument: "{ai_argument.strip()}"\n'
+        f'USER REBUTTAL (30s voice):\n"{cleaned_transcript}"'
+    )
+
+    raw = _call_gemini(
+        contents=prompt,
+        system_instruction=system_instruction,
+        temperature=0.3,
+        response_mime_type="application/json",
+    )
+    parsed = _parse_json_response(raw)
+
+    def _clamp_10(val: Any) -> int:
+        try:
+            n = int(round(float(val)))
+        except (TypeError, ValueError):
+            n = 5
+        return max(1, min(10, n))
+
+    feedback = _trim_to_max_words(parsed.get("feedback") or "Good effort addressing the topic.", 48)
+    tip = _trim_to_max_words(parsed.get("tip") or "State one concrete example right after your main claim.", 28)
+
+    return {
+        "structure_score": _clamp_10(parsed.get("structure_score")),
+        "clarity_score": _clamp_10(parsed.get("clarity_score")),
+        "persuasiveness_score": _clamp_10(parsed.get("persuasiveness_score")),
+        "feedback": feedback,
+        "tip": tip,
+        "total_response_words": len((feedback + " " + tip).split()),
+    }

@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertCircle,
+  Languages,
   Loader2,
   Mic,
   Pause,
@@ -22,6 +23,11 @@ import { Card } from "./ui/card";
 const MAX_SECONDS = 180; // 3-minute backend limit
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB backend upload limit
 const ANALYZE_TIMEOUT_MS = 120_000; // 2 minutes for cold start + Whisper CPU
+const WHISPER_LANGUAGES = [
+  { code: "en", label: "English" },
+  { code: "ta", label: "Tamil (தமிழ்)" },
+  { code: "hi", label: "Hindi (हिन्दी)" },
+];
 const WAVEFORM_BAR_COUNT = 28;
 const IDLE_BARS = [
   14, 22, 18, 30, 20, 38, 26, 46, 32, 52, 28, 44, 36, 56, 50, 34, 42, 26, 48,
@@ -61,12 +67,16 @@ export default function SpeechRecorder({
   onAnalysisComplete,
   onResetReport,
   onAnalyzingChange,
+  audioElementRef,
+  onSessionAudioChange,
+  onPlaybackTimeChange,
 }) {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [audioInputs, setAudioInputs] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState("");
+  const [selectedLanguage, setSelectedLanguage] = useState("en");
   const [devicesChecked, setDevicesChecked] = useState(false);
   const [audioBlob, setAudioBlob] = useState(null);
   const [audioFilename, setAudioFilename] = useState("recording.webm");
@@ -284,12 +294,13 @@ export default function SpeechRecorder({
   }, []);
 
   useEffect(() => {
+    onSessionAudioChange?.(audioUrl);
     return () => {
       if (audioUrl) {
         URL.revokeObjectURL(audioUrl);
       }
     };
-  }, [audioUrl]);
+  }, [audioUrl, onSessionAudioChange]);
 
   const stopRecording = () => {
     clearRecordTimer();
@@ -514,6 +525,7 @@ export default function SpeechRecorder({
     try {
       const formData = new FormData();
       formData.append("file", audioBlob, audioFilename);
+      formData.append("language", selectedLanguage);
 
       const response = await authFetch("/analyze", {
         method: "POST",
@@ -609,10 +621,28 @@ export default function SpeechRecorder({
           </h2>
         </div>
 
-        {/* Microphone Selector */}
-        {!isRecording && devicesChecked && (
-          <div className="w-full sm:w-auto">
-            {audioInputs.length > 0 ? (
+        {/* Language & Microphone Selectors */}
+        {!isRecording && (
+          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+            <div className="flex items-center gap-2">
+              <Languages className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-teal-400" />
+              <select
+                id="language-select"
+                value={selectedLanguage}
+                onChange={(e) => setSelectedLanguage(e.target.value)}
+                disabled={isAnalyzing}
+                aria-label="Select speech language for Whisper"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-1.5 text-xs font-semibold text-slate-700 transition focus:border-indigo-500 focus:outline-none sm:w-40 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200"
+              >
+                {WHISPER_LANGUAGES.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {devicesChecked && audioInputs.length > 0 && (
               <div className="flex items-center gap-2">
                 <Mic className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 <select
@@ -621,7 +651,7 @@ export default function SpeechRecorder({
                   onChange={(e) => setSelectedDeviceId(e.target.value)}
                   disabled={isAnalyzing}
                   aria-label="Select microphone"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-1.5 text-xs font-medium text-slate-700 transition focus:border-indigo-500 focus:outline-none sm:w-52 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-1.5 text-xs font-medium text-slate-700 transition focus:border-indigo-500 focus:outline-none sm:w-48 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200"
                 >
                   <option value="">Default Microphone</option>
                   {audioInputs.map((device, idx) => (
@@ -631,7 +661,9 @@ export default function SpeechRecorder({
                   ))}
                 </select>
               </div>
-            ) : (
+            )}
+
+            {devicesChecked && audioInputs.length === 0 && (
               <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/80 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300">
                 <span>No mic detected (open localhost:5173 or upload audio)</span>
                 <button
@@ -952,13 +984,21 @@ export default function SpeechRecorder({
           >
             <div className="mb-2 flex items-center justify-between gap-2">
               <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Playback Preview
+                Playback Preview (Session Only — Not Stored)
               </p>
               <Badge variant="default" className="font-mono text-[11px]">
                 {audioFilename}
               </Badge>
             </div>
-            <audio controls src={audioUrl} className="w-full" />
+            <audio
+              ref={audioElementRef}
+              controls
+              src={audioUrl}
+              onTimeUpdate={(e) =>
+                onPlaybackTimeChange?.(e.currentTarget.currentTime)
+              }
+              className="w-full"
+            />
           </motion.div>
         )}
       </AnimatePresence>

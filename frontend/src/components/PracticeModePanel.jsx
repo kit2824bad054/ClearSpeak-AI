@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   Briefcase,
   Clock,
+  FileText,
   Loader2,
   Mic,
   Presentation,
@@ -18,6 +19,7 @@ import { Skeleton } from "./ui/skeleton";
 
 const MODES = [
   { id: "free", label: "Free Practice", icon: Mic },
+  { id: "script", label: "Script Mode", icon: FileText },
   { id: "interview", label: "Interview", icon: Briefcase },
   { id: "presentation", label: "Presentation", icon: Presentation },
   { id: "self_introduction", label: "Self-introduction", icon: UserRound },
@@ -29,21 +31,24 @@ export default function PracticeModePanel({
   mode,
   durationMinutes,
   topicData,
+  scriptText = "",
   onModeChange,
   onDurationChange,
   onTopicGenerated,
+  onScriptTextChange,
 }) {
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState("");
   const { authFetch } = useAuth();
 
-  const isGuidedMode = mode !== "free";
+  const isGuidedMode = mode !== "free" && mode !== "script";
+  const isScriptMode = mode === "script";
 
   const handleGenerateTopic = async (
     targetMode = mode,
     targetDuration = durationMinutes
   ) => {
-    if (targetMode === "free" || isGenerating) return;
+    if (targetMode === "free" || targetMode === "script" || isGenerating) return;
     if (!backendConnected) {
       setError(
         "Backend is disconnected. Start the backend server and click Retry at the top."
@@ -137,6 +142,39 @@ export default function PracticeModePanel({
           );
         })}
       </div>
+
+      {/* Script Mode Editor */}
+      <AnimatePresence>
+        {isScriptMode && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            className="overflow-hidden"
+          >
+            <div className="mt-4 rounded-2xl border border-teal-200/70 bg-gradient-to-br from-indigo-50/60 via-white to-teal-50/70 p-4 dark:border-teal-900/50 dark:from-indigo-950/35 dark:via-slate-900/70 dark:to-teal-950/30">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <Badge variant="teal">
+                  <FileText className="h-3 w-3" />
+                  Script Teleprompter &amp; Word Diff
+                </Badge>
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {scriptText.trim()
+                    ? `${scriptText.trim().split(/\s+/).length} words`
+                    : "Paste your script before recording"}
+                </span>
+              </div>
+              <textarea
+                rows={4}
+                value={scriptText}
+                onChange={(e) => onScriptTextChange?.(e.target.value)}
+                placeholder="Paste your presentation, pitch, or reading passage here. After recording, ClearSpeak highlights missed, added, and changed words..."
+                className="w-full rounded-xl border border-slate-200 bg-white/95 p-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-100 dark:placeholder:text-slate-500"
+              />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Topic Generator & Display */}
       <AnimatePresence>
