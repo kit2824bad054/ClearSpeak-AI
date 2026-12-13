@@ -85,6 +85,7 @@ export default function SpeechRecorder({
   const [analyzeSeconds, setAnalyzeSeconds] = useState(0);
   const [error, setError] = useState("");
   const [permissionDenied, setPermissionDenied] = useState(false);
+  const [micNotFound, setMicNotFound] = useState(false);
   const [volumeLevel, setVolumeLevel] = useState(0);
   const [waveformBars, setWaveformBars] = useState(() =>
     Array(WAVEFORM_BAR_COUNT).fill(12)
@@ -279,6 +280,12 @@ export default function SpeechRecorder({
       const mics = devices.filter((d) => d.kind === "audioinput");
       setAudioInputs(mics);
       setDevicesChecked(true);
+      setSelectedDeviceId((prev) =>
+        prev && !mics.some((d) => d.deviceId === prev) ? "" : prev
+      );
+      if (mics.length > 0) {
+        setMicNotFound(false);
+      }
     } catch {
       setDevicesChecked(true);
     }
@@ -362,6 +369,7 @@ export default function SpeechRecorder({
   const startRecording = async () => {
     setError("");
     setPermissionDenied(false);
+    setMicNotFound(false);
     setIsPaused(false);
     if (onResetReport) onResetReport();
 
@@ -388,7 +396,13 @@ export default function SpeechRecorder({
           audio: audioConstraint,
         });
       } catch (constraintErr) {
-        if (selectedDeviceId && constraintErr.name === "OverconstrainedError") {
+        if (
+          selectedDeviceId &&
+          (constraintErr.name === "OverconstrainedError" ||
+            constraintErr.name === "NotFoundError" ||
+            constraintErr.name === "AbortError")
+        ) {
+          setSelectedDeviceId("");
           stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         } else {
           throw constraintErr;
@@ -444,8 +458,10 @@ export default function SpeechRecorder({
         err.name === "NotFoundError" ||
         err.name === "DevicesNotFoundError"
       ) {
+        setMicNotFound(true);
+        refreshAudioDevices();
         setError(
-          "No microphone was found on this device. Check that your mic is plugged in and enabled in Windows Sound & Privacy settings, or click 'Upload Audio File' to test with an existing clip."
+          "No active microphone was found by Windows/browser."
         );
       } else if (err.name === "NotReadableError") {
         setError(
@@ -464,6 +480,7 @@ export default function SpeechRecorder({
     setElapsedSeconds(0);
     setError("");
     setPermissionDenied(false);
+    setMicNotFound(false);
     if (onResetReport) onResetReport();
   };
 
@@ -474,6 +491,7 @@ export default function SpeechRecorder({
 
     setError("");
     setPermissionDenied(false);
+    setMicNotFound(false);
     if (onResetReport) onResetReport();
 
     if (file.size === 0) {
@@ -1061,6 +1079,59 @@ export default function SpeechRecorder({
                 <p className="mt-0.5 text-xs leading-relaxed opacity-90">
                   {error}
                 </p>
+                {micNotFound && (
+                  <div className="mt-2.5 space-y-2.5 text-xs">
+                    <ul className="list-disc space-y-1 pl-4">
+                      <li>
+                        Plug in or connect a headset/mic, then check{" "}
+                        <strong>
+                          Windows Settings &rarr; System &rarr; Sound &rarr; Input
+                        </strong>{" "}
+                        shows an enabled microphone.
+                      </li>
+                      <li>
+                        Confirm{" "}
+                        <strong>
+                          Settings &rarr; Privacy &amp; security &rarr; Microphone
+                        </strong>{" "}
+                        and <strong>Let desktop apps access your microphone</strong>{" "}
+                        are turned <strong>On</strong>.
+                      </li>
+                      <li>
+                        Open <strong>http://localhost:5173</strong> in{" "}
+                        <strong>Google Chrome</strong> or{" "}
+                        <strong>Microsoft Edge</strong> (not an embedded editor
+                        preview).
+                      </li>
+                    </ul>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          await refreshAudioDevices();
+                          startRecording();
+                        }}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>Retry Microphone</span>
+                      </Button>
+
+                      <label className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60">
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>Upload Audio File Instead</span>
+                        <input
+                          type="file"
+                          accept="audio/*,.webm,.wav,.mp3,.m4a,.ogg"
+                          onChange={handleFileUpload}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
+
                 {permissionDenied && (
                   <ul className="mt-2 list-disc space-y-1 pl-4 text-xs">
                     <li>

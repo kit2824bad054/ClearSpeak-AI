@@ -477,6 +477,9 @@ export function createLiveSpeechEngine(initialOptions = {}) {
         message:
           err?.name === "NotAllowedError"
             ? "Microphone permission was denied for live volume detection."
+            : err?.name === "NotFoundError" ||
+              err?.name === "DevicesNotFoundError"
+            ? "No active microphone was found on this device. Connect/enable a mic in Windows Sound settings and open localhost:5173 in Chrome or Edge."
             : err?.message || "Could not access microphone for volume monitoring.",
       });
     }
