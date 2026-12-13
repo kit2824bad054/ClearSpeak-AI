@@ -1,16 +1,23 @@
-import { animate, motion } from "framer-motion";
+import { AnimatePresence, animate, motion } from "framer-motion";
 import { jsPDF } from "jspdf";
 import {
   Activity,
   AudioWaveform,
+  BookOpenCheck,
+  CheckCheck,
   Download,
   FileText,
   Gauge,
   Lightbulb,
+  Loader2,
   MessageSquareWarning,
   Play,
+  RefreshCw,
+  Square,
+  Volume2,
+  X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -21,6 +28,13 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { useAuth } from "../context/AuthContext";
+import {
+  buildCorrectedTranscript,
+  findMistakeFeedback,
+  mapMistakesToWordTokens,
+  splitRawTranscriptByMistakes,
+} from "../utils/grammarHelpers";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
@@ -64,7 +78,34 @@ function getExpressivenessBadge(status) {
   }
 }
 
-function CircularClarityGauge({ score, rating }) {
+function getGrammarBadge(score, mistakeCount) {
+  const numeric = Number(score) || 0;
+  if (mistakeCount === 0 || numeric >= 90) {
+    return { label: "Strong Grammar", variant: "teal" };
+  }
+  if (numeric >= 75) {
+    return { label: "Good", variant: "indigo" };
+  }
+  if (numeric >= 55) {
+    return { label: "Needs Polish", variant: "warning" };
+  }
+  return { label: "Focus Area", variant: "danger" };
+}
+
+function CircularScoreGauge({
+  score,
+  badgeLabel,
+  badgeVariant = "indigo",
+  description,
+  gradId = "clarityGaugeGradient",
+  gradientStops = [
+    { offset: "0%", color: "#4f46e5" },
+    { offset: "55%", color: "#2563eb" },
+    { offset: "100%", color: "#14b8a6" },
+  ],
+  auraClass = "from-indigo-500/15 to-teal-400/20",
+  compact = false,
+}) {
   const radius = 52;
   const circumference = 2 * Math.PI * radius;
   const clamped = Math.max(0, Math.min(100, Number(score) || 0));
@@ -80,23 +121,30 @@ function CircularClarityGauge({ score, rating }) {
   }, [clamped]);
 
   const targetOffset = circumference - (clamped / 100) * circumference;
-  const gradId = "clarityGaugeGradient";
 
   return (
-    <div className="flex items-center gap-5">
-      <div className="relative h-32 w-32 shrink-0">
+    <div className={`flex items-center ${compact ? "gap-3.5" : "gap-5"}`}>
+      <div
+        className={`relative shrink-0 ${
+          compact ? "h-24 w-24" : "h-28 w-28 sm:h-32 sm:w-32"
+        }`}
+      >
         {/* Soft glowing aura behind gauge */}
         <div
           aria-hidden="true"
-          className="absolute inset-3 rounded-full bg-gradient-to-tr from-indigo-500/15 to-teal-400/20 blur-md"
+          className={`absolute inset-3 rounded-full bg-gradient-to-tr blur-md ${auraClass}`}
         />
 
         <svg className="relative h-full w-full -rotate-90" viewBox="0 0 132 132">
           <defs>
             <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="#4f46e5" />
-              <stop offset="55%" stopColor="#2563eb" />
-              <stop offset="100%" stopColor="#14b8a6" />
+              {gradientStops.map((stop) => (
+                <stop
+                  key={stop.offset}
+                  offset={stop.offset}
+                  stopColor={stop.color}
+                />
+              ))}
             </linearGradient>
           </defs>
 
@@ -125,7 +173,11 @@ function CircularClarityGauge({ score, rating }) {
         </svg>
 
         <div className="absolute inset-0 flex flex-col items-center justify-center">
-          <span className="text-2xl font-extrabold tracking-tight text-slate-900 tabular-nums dark:text-white">
+          <span
+            className={`font-extrabold tracking-tight text-slate-900 tabular-nums dark:text-white ${
+              compact ? "text-xl" : "text-2xl"
+            }`}
+          >
             {Number.isInteger(clamped)
               ? Math.round(displayScore)
               : displayScore.toFixed(1)}
@@ -136,13 +188,12 @@ function CircularClarityGauge({ score, rating }) {
         </div>
       </div>
 
-      <div className="min-w-0 space-y-2">
-        <Badge variant={getClarityVariant(rating)} className="px-3 py-0.5">
-          {rating}
+      <div className="min-w-0 space-y-1.5">
+        <Badge variant={badgeVariant} className="px-2.5 py-0.5">
+          {badgeLabel}
         </Badge>
         <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          Weighted score combining pace, low fillers, pause control, and volume
-          steadiness.
+          {description}
         </p>
       </div>
     </div>
@@ -241,7 +292,7 @@ function ScoreTooltip({ active, payload }) {
   );
 }
 
-function exportReportPdf({ result, tips, practiceFeedback }) {
+function exportReportPdf({ result, tips, practiceFeedback, grammarData }) {
   const { transcript, analysis } = result;
   const { pace, fillers, pauses, volume_consistency: volume, clarity } = analysis;
   const breakdown = clarity.breakdown || {};
@@ -324,6 +375,11 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
       `Vocal Expressiveness (Pitch): ${pitch.expressiveness_score} / 100 (${pitch.status})`
     );
   }
+  if (grammarData && typeof grammarData.score === "number") {
+    addParagraph(
+      `Grammar Score: ${grammarData.score} / 100 (${grammarData.mistake_count ?? 0} spoken grammar issue(s))`
+    );
+  }
 
   addHeading("3 Simple Tips to Improve");
   tips.forEach((tip, idx) => {
@@ -352,11 +408,155 @@ function exportReportPdf({ result, tips, practiceFeedback }) {
 export default function AnalysisReport({
   result,
   practiceFeedback = null,
+  backendConnected = true,
   isDark = false,
   hasSessionAudio = false,
   activeAudioTime = null,
   onWordClick = null,
 }) {
+  const { authFetch } = useAuth();
+  const [grammarData, setGrammarData] = useState(result?.grammar || null);
+  const [grammarLoading, setGrammarLoading] = useState(false);
+  const [grammarError, setGrammarError] = useState("");
+  const [selectedMistakeIdx, setSelectedMistakeIdx] = useState(null);
+  const [showCorrectedTranscript, setShowCorrectedTranscript] = useState(false);
+  const [speakingId, setSpeakingId] = useState(null);
+
+  const transcriptText = (result?.transcript?.text || "").trim();
+
+  const stopSpeech = useCallback(() => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingId(null);
+  }, []);
+
+  const speakText = useCallback(
+    (text, id) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        setGrammarError(
+          "Text-to-speech is not supported in this browser."
+        );
+        return;
+      }
+      if (!text) return;
+      if (speakingId === id) {
+        stopSpeech();
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = "en-US";
+      utterance.rate = 0.96;
+      utterance.onend = () => setSpeakingId(null);
+      utterance.onerror = () => setSpeakingId(null);
+      setSpeakingId(id);
+      window.speechSynthesis.speak(utterance);
+    },
+    [speakingId, stopSpeech]
+  );
+
+  useEffect(() => () => stopSpeech(), [stopSpeech]);
+
+  const attemptId =
+    typeof result?.attempt_id === "number" ? result.attempt_id : null;
+
+  const fetchGrammarCheck = useCallback(
+    async (textToCheck, currentAttemptId = attemptId) => {
+      if (!textToCheck) return;
+      setGrammarLoading(true);
+      setGrammarError("");
+      try {
+        const response = await authFetch("/grammar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: textToCheck,
+            attempt_id: currentAttemptId,
+          }),
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(data?.detail || "Could not check spoken grammar.");
+        }
+        setGrammarData(data);
+      } catch (err) {
+        setGrammarError(err.message || "Could not check spoken grammar.");
+      } finally {
+        setGrammarLoading(false);
+      }
+    },
+    [authFetch, attemptId]
+  );
+
+  useEffect(() => {
+    stopSpeech();
+    setSelectedMistakeIdx(null);
+    setShowCorrectedTranscript(false);
+    setGrammarError("");
+
+    if (result?.grammar) {
+      setGrammarData(result.grammar);
+      setGrammarLoading(false);
+      return;
+    }
+
+    setGrammarData(null);
+    if (!transcriptText || !backendConnected) return;
+
+    let cancelled = false;
+    (async () => {
+      setGrammarLoading(true);
+      try {
+        const response = await authFetch("/grammar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: transcriptText,
+            attempt_id: attemptId,
+          }),
+        });
+        const data = await response.json().catch(() => null);
+        if (cancelled) return;
+        if (!response.ok) {
+          throw new Error(data?.detail || "Could not check spoken grammar.");
+        }
+        setGrammarData(data);
+      } catch (err) {
+        if (!cancelled) {
+          setGrammarError(err.message || "Could not check spoken grammar.");
+        }
+      } finally {
+        if (!cancelled) setGrammarLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [result, transcriptText, attemptId, backendConnected, authFetch, stopSpeech]);
+
+  const grammarMistakes = useMemo(
+    () => (Array.isArray(grammarData?.mistakes) ? grammarData.mistakes : []),
+    [grammarData]
+  );
+
+  const selectedMistake =
+    selectedMistakeIdx !== null && grammarMistakes[selectedMistakeIdx]
+      ? grammarMistakes[selectedMistakeIdx]
+      : null;
+
+  const selectedMistakeFeedback = useMemo(
+    () => findMistakeFeedback(selectedMistake, grammarData),
+    [selectedMistake, grammarData]
+  );
+
+  const correctedFullTranscript = useMemo(
+    () =>
+      buildCorrectedTranscript(result?.transcript?.text || "", grammarData),
+    [result?.transcript?.text, grammarData]
+  );
+
   if (!result || !result.analysis) return null;
 
   const { transcript, analysis } = result;
@@ -408,7 +608,19 @@ export default function AnalysisReport({
   ];
 
   const allWords = (transcript?.segments || []).flatMap((seg) => seg.words || []);
+  const wordTokens = mapMistakesToWordTokens(
+    transcript?.text || "",
+    allWords,
+    grammarMistakes
+  );
+  const rawSegments =
+    allWords.length === 0
+      ? splitRawTranscriptByMistakes(transcript?.text || "", grammarMistakes)
+      : [];
   const tips = generateImprovementTips(analysis);
+  const grammarBadge = grammarData
+    ? getGrammarBadge(grammarData.score, grammarMistakes.length)
+    : null;
 
   const axisColor = isDark ? "#94a3b8" : "#475569";
   const gridColor = isDark ? "#1e293b" : "#e2e8f0";
@@ -434,24 +646,33 @@ export default function AnalysisReport({
         <Button
           variant="outline"
           size="sm"
-          onClick={() => exportReportPdf({ result, tips, practiceFeedback })}
+          onClick={() =>
+            exportReportPdf({ result, tips, practiceFeedback, grammarData })
+          }
         >
           <Download className="h-3.5 w-3.5 text-indigo-600 dark:text-teal-400" />
           <span>Download PDF</span>
         </Button>
       </div>
 
-      {/* Top Bento KPI Row: Clarity Gauge + Pace + Fillers */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <Card className="p-5 transition-transform duration-200 hover:-translate-y-0.5 lg:col-span-5">
+      {/* Top Bento KPI Row: Clarity Gauge + Pace + Grammar Score + Fillers */}
+      <section className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-12">
+        <Card className="p-5 transition-transform duration-200 hover:-translate-y-0.5 xl:col-span-4">
           <div className="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             <Gauge className="h-3.5 w-3.5 text-indigo-600 dark:text-teal-400" />
             Clarity Score
           </div>
-          <CircularClarityGauge score={clarity.score} rating={clarity.rating} />
+          <CircularScoreGauge
+            score={clarity.score}
+            badgeLabel={clarity.rating}
+            badgeVariant={getClarityVariant(clarity.rating)}
+            description="Pace, low fillers, pause control, and volume steadiness."
+            gradId="clarityGaugeGradient"
+            compact
+          />
         </Card>
 
-        <Card className="flex flex-col justify-between p-5 transition-transform duration-200 hover:-translate-y-0.5 lg:col-span-3">
+        <Card className="flex flex-col justify-between p-5 transition-transform duration-200 hover:-translate-y-0.5 xl:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               <Activity className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
@@ -470,7 +691,69 @@ export default function AnalysisReport({
           </div>
         </Card>
 
-        <Card className="flex flex-col justify-between p-5 transition-transform duration-200 hover:-translate-y-0.5 lg:col-span-4">
+        <Card className="flex flex-col justify-between p-5 transition-transform duration-200 hover:-translate-y-0.5 xl:col-span-3">
+          <div className="mb-3 flex items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <BookOpenCheck className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
+              Grammar Score
+            </span>
+            {grammarData?.cached && (
+              <span className="text-[10px] font-medium lowercase text-slate-400">
+                cached
+              </span>
+            )}
+          </div>
+
+          {grammarLoading ? (
+            <div className="flex items-center gap-3 py-2 text-xs text-slate-500 dark:text-slate-400">
+              <Loader2 className="h-6 w-6 animate-spin text-violet-600 dark:text-violet-400" />
+              <span>Checking spoken grammar with LanguageTool &amp; AI...</span>
+            </div>
+          ) : grammarData ? (
+            <CircularScoreGauge
+              score={grammarData.score}
+              badgeLabel={grammarBadge.label}
+              badgeVariant={grammarBadge.variant}
+              description={
+                grammarMistakes.length === 0
+                  ? "No spoken grammar mistakes found."
+                  : `${grammarMistakes.length} grammar issue${
+                      grammarMistakes.length === 1 ? "" : "s"
+                    } underlined below.`
+              }
+              gradId="grammarGaugeGradient"
+              gradientStops={[
+                { offset: "0%", color: "#7c3aed" },
+                { offset: "55%", color: "#8b5cf6" },
+                { offset: "100%", color: "#06b6d4" },
+              ]}
+              auraClass="from-violet-500/15 to-cyan-400/20"
+              compact
+            />
+          ) : (
+            <div className="space-y-2">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {grammarError ||
+                  (backendConnected
+                    ? "Run grammar check on this transcript."
+                    : "Connect the backend to run grammar analysis.")}
+              </p>
+              {transcriptText && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => fetchGrammarCheck(transcriptText)}
+                  disabled={!backendConnected}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Check Grammar</span>
+                </Button>
+              )}
+            </div>
+          )}
+        </Card>
+
+        <Card className="flex flex-col justify-between p-5 transition-transform duration-200 hover:-translate-y-0.5 xl:col-span-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               <MessageSquareWarning className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
@@ -670,7 +953,7 @@ export default function AnalysisReport({
               </Badge>
             ) : (
               <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                Record or upload audio in this session to jump by word
+                Record or upload audio/video in this session to jump by word
               </span>
             )}
           </div>
@@ -686,17 +969,41 @@ export default function AnalysisReport({
                 Possible filler (like, actually)
               </span>
             </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block border-b-2 border-violet-500 bg-violet-100 px-1 text-[10px] font-bold text-violet-900 underline decoration-violet-500 decoration-wavy dark:bg-violet-950 dark:text-violet-200">
+                abc
+              </span>
+              <span className="text-slate-600 dark:text-slate-400">
+                Grammar mistake (click to fix)
+              </span>
+            </span>
+
+            {grammarMistakes.length > 0 && (
+              <Button
+                variant={showCorrectedTranscript ? "primary" : "outline"}
+                size="sm"
+                onClick={() => setShowCorrectedTranscript((prev) => !prev)}
+                className="ml-auto"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                <span>
+                  {showCorrectedTranscript
+                    ? "Hide Corrected Transcript"
+                    : "Apply all corrections"}
+                </span>
+              </Button>
+            )}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200/70 bg-slate-50/80 p-4 text-sm leading-7 text-slate-800 sm:text-base sm:leading-8 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-200">
-          {allWords.length > 0 ? (
-            allWords.map((wordObj, idx) => {
+          {wordTokens.length > 0 ? (
+            wordTokens.map((token, idx) => {
+              const { wordObj, text, mistakeIndex, mistake } = token;
               const matchedFiller = findMatchingFiller(
                 wordObj,
                 fillers.items || []
               );
-              const text = (wordObj.word || "").trim();
               const wStart = Number(wordObj.start ?? 0);
               const wEnd = Number(wordObj.end ?? wStart);
               const isPlayingHere =
@@ -705,26 +1012,51 @@ export default function AnalysisReport({
                 activeAudioTime > 0 &&
                 activeAudioTime >= wStart &&
                 activeAudioTime <= wEnd + 0.08;
+              const isSelectedMistake =
+                mistakeIndex >= 0 && selectedMistakeIdx === mistakeIndex;
 
-              const baseWordStyle = matchedFiller
+              const fillerStyle = matchedFiller
                 ? matchedFiller.possible_filler
                   ? "bg-amber-100 text-amber-900 border-b-2 border-amber-400 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-500"
                   : "bg-rose-100 text-rose-800 border-b-2 border-rose-400 dark:bg-rose-950/70 dark:text-rose-200 dark:border-rose-500"
                 : "";
 
-              const activeHighlight = isPlayingHere
+              const grammarStyle = mistake
+                ? "bg-violet-100/80 text-violet-950 underline decoration-wavy decoration-2 decoration-violet-500 underline-offset-4 dark:bg-violet-950/65 dark:text-violet-100 dark:decoration-violet-400"
+                : "";
+
+              const baseWordStyle = mistake
+                ? grammarStyle
+                : fillerStyle;
+
+              const activeHighlight = isSelectedMistake
+                ? "ring-2 ring-violet-500"
+                : isPlayingHere
                 ? "ring-2 ring-indigo-500 bg-indigo-100/90 text-indigo-950 dark:ring-teal-400 dark:bg-teal-950/80 dark:text-teal-100"
                 : "";
 
-              if (hasSessionAudio && onWordClick) {
+              if (mistake || (hasSessionAudio && onWordClick)) {
                 return (
                   <span key={`${idx}-${wStart}`}>
                     <button
                       type="button"
-                      onClick={() => onWordClick(wStart)}
-                      title={`Play from ${wStart.toFixed(2)}s`}
-                      className={`inline rounded-sm px-1 py-0.5 font-normal transition hover:bg-indigo-100/80 hover:text-indigo-900 dark:hover:bg-teal-950/60 dark:hover:text-teal-200 ${
-                        matchedFiller ? "font-medium" : ""
+                      onClick={() => {
+                        if (mistake) {
+                          setSelectedMistakeIdx((prev) =>
+                            prev === mistakeIndex ? null : mistakeIndex
+                          );
+                        }
+                        if (hasSessionAudio && onWordClick) {
+                          onWordClick(wStart);
+                        }
+                      }}
+                      title={
+                        mistake
+                          ? `Grammar (${mistake.category}): ${mistake.reason}`
+                          : `Play from ${wStart.toFixed(2)}s`
+                      }
+                      className={`inline cursor-pointer rounded-sm px-1 py-0.5 font-normal transition hover:bg-indigo-100/80 hover:text-indigo-900 dark:hover:bg-teal-950/60 dark:hover:text-teal-200 ${
+                        matchedFiller || mistake ? "font-medium" : ""
                       } ${baseWordStyle} ${activeHighlight}`}
                     >
                       {text}
@@ -733,29 +1065,205 @@ export default function AnalysisReport({
                 );
               }
 
-              if (!matchedFiller) {
-                return <span key={`${idx}-${wStart}`}>{text} </span>;
-              }
-
-              return (
-                <span key={`${idx}-${wStart}`}>
-                  <mark
-                    title={
-                      matchedFiller.possible_filler
-                        ? `Possible filler at ${matchedFiller.timestamp}s`
-                        : `Filler at ${matchedFiller.timestamp}s`
-                    }
-                    className={`rounded-sm px-1 py-0.5 font-medium ${baseWordStyle}`}
-                  >
-                    {text}
-                  </mark>{" "}
-                </span>
-              );
+              return <span key={`${idx}-${wStart}`}>{text} </span>;
             })
+          ) : rawSegments.length > 0 ? (
+            <p>
+              {rawSegments.map((seg, idx) =>
+                seg.mistake ? (
+                  <button
+                    key={`${idx}-${seg.mistakeIndex}`}
+                    type="button"
+                    onClick={() =>
+                      setSelectedMistakeIdx((prev) =>
+                        prev === seg.mistakeIndex ? null : seg.mistakeIndex
+                      )
+                    }
+                    className={`inline cursor-pointer rounded-sm px-1 py-0.5 font-medium underline decoration-violet-500 decoration-wavy decoration-2 underline-offset-4 bg-violet-100/80 text-violet-950 dark:bg-violet-950/65 dark:text-violet-100 dark:decoration-violet-400 ${
+                      selectedMistakeIdx === seg.mistakeIndex
+                        ? "ring-2 ring-violet-500"
+                        : ""
+                    }`}
+                  >
+                    {seg.text}
+                  </button>
+                ) : (
+                  <span key={idx}>{seg.text}</span>
+                )
+              )}
+            </p>
           ) : (
             <p>{transcript?.text || "No transcript text available."}</p>
           )}
         </div>
+
+        {/* Selected Grammar Mistake Card */}
+        <AnimatePresence>
+          {selectedMistake && selectedMistakeFeedback && (
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              className="mt-4 rounded-2xl border border-violet-200 bg-violet-50/75 p-4 dark:border-violet-800/70 dark:bg-violet-950/35"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="indigo" className="uppercase">
+                    {selectedMistakeFeedback.category}
+                  </Badge>
+                  <span className="text-xs font-semibold text-violet-900 dark:text-violet-200">
+                    Grammar Fix Suggestion
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedMistakeIdx(null)}
+                  aria-label="Close grammar card"
+                  className="rounded-lg p-1 text-slate-400 transition hover:bg-violet-200/60 hover:text-slate-700 dark:hover:bg-violet-900/50 dark:hover:text-slate-200"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="rounded-xl border border-rose-200/80 bg-white/90 p-3 dark:border-rose-900/50 dark:bg-slate-900/80">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                    What you said
+                  </p>
+                  <p className="mt-1 text-sm font-medium text-slate-800 dark:text-slate-100">
+                    {selectedMistakeFeedback.originalSentence}
+                  </p>
+                  {selectedMistakeFeedback.whatYouSaid && (
+                    <p className="mt-1 text-xs text-rose-600 dark:text-rose-300">
+                      Flagged phrase: &ldquo;{selectedMistakeFeedback.whatYouSaid}&rdquo;
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-teal-200/80 bg-white/90 p-3 dark:border-teal-900/50 dark:bg-slate-900/80">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-teal-600 dark:text-teal-400">
+                    Corrected version
+                  </p>
+                  <p className="mt-1 text-sm font-medium text-slate-900 dark:text-white">
+                    {selectedMistakeFeedback.correctedSentence}
+                  </p>
+                  {selectedMistakeFeedback.suggestedCorrection && (
+                    <p className="mt-1 text-xs text-teal-700 dark:text-teal-300">
+                      Quick fix: &ldquo;{selectedMistakeFeedback.suggestedCorrection}&rdquo;
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    Reason:{" "}
+                  </span>
+                  {selectedMistakeFeedback.reason}
+                </p>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    speakText(
+                      selectedMistakeFeedback.correctedSentence,
+                      `mistake-${selectedMistakeIdx}`
+                    )
+                  }
+                  className="shrink-0"
+                >
+                  {speakingId === `mistake-${selectedMistakeIdx}` ? (
+                    <>
+                      <Square className="h-3.5 w-3.5 fill-current text-rose-600" />
+                      <span>Stop Audio</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
+                      <span>Hear Corrected Sentence</span>
+                    </>
+                  )}
+                </Button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Quick Clickable Mistake Pills */}
+        {grammarMistakes.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Grammar fixes:
+            </span>
+            {grammarMistakes.map((item, idx) => (
+              <button
+                key={`${item.original}-${item.position?.offset}-${idx}`}
+                type="button"
+                onClick={() =>
+                  setSelectedMistakeIdx((prev) => (prev === idx ? null : idx))
+                }
+                className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                  selectedMistakeIdx === idx
+                    ? "border-violet-500 bg-violet-600 text-white"
+                    : "border-violet-200 bg-violet-50 text-violet-800 hover:border-violet-400 dark:border-violet-800 dark:bg-violet-950/60 dark:text-violet-200"
+                }`}
+              >
+                &ldquo;{item.original}&rdquo;
+                {item.suggested_correction
+                  ? ` → "${item.suggested_correction}"`
+                  : ""}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Full Corrected Transcript Drawer ("Apply all corrections") */}
+        <AnimatePresence>
+          {showCorrectedTranscript && grammarMistakes.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              className="mt-4 rounded-2xl border border-teal-200/90 bg-gradient-to-br from-teal-50/80 to-indigo-50/50 p-4 dark:border-teal-800/70 dark:from-teal-950/40 dark:to-indigo-950/30"
+            >
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <CheckCheck className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Clean Corrected Transcript
+                  </h4>
+                  <Badge variant="teal">Your exact meaning kept</Badge>
+                </div>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    speakText(correctedFullTranscript, "full-corrected")
+                  }
+                >
+                  {speakingId === "full-corrected" ? (
+                    <>
+                      <Square className="h-3.5 w-3.5 fill-current text-rose-600" />
+                      <span>Stop Audio</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                      <span>Hear Corrected Transcript</span>
+                    </>
+                  )}
+                </Button>
+              </div>
+
+              <p className="rounded-xl border border-teal-200/70 bg-white/85 p-3.5 text-sm leading-7 text-slate-800 dark:border-teal-900/50 dark:bg-slate-900/80 dark:text-slate-100">
+                {correctedFullTranscript}
+              </p>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {fillers.items && fillers.items.length > 0 && (
           <div className="mt-4 flex flex-wrap gap-2">

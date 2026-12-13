@@ -21,7 +21,7 @@ import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 
 const MAX_SECONDS = 180; // 3-minute backend limit
-const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB backend upload limit
+const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB backend upload limit (supports audio & video)
 const ANALYZE_TIMEOUT_MS = 120_000; // 2 minutes for cold start + Whisper CPU
 const WHISPER_LANGUAGES = [
   { code: "en", label: "English" },
@@ -375,7 +375,7 @@ export default function SpeechRecorder({
 
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       setError(
-        "Your browser does not support audio recording. Try Chrome, Edge, or Firefox, or use Upload Audio File."
+        "Your browser does not support audio recording. Try Chrome, Edge, or Firefox, or use Upload Audio / Video."
       );
       return;
     }
@@ -495,12 +495,12 @@ export default function SpeechRecorder({
     if (onResetReport) onResetReport();
 
     if (file.size === 0) {
-      setError("The selected file is empty. Please choose a valid audio file.");
+      setError("The selected file is empty. Please choose a valid audio or video file.");
       return;
     }
     if (file.size > MAX_FILE_BYTES) {
       setError(
-        "File is larger than 25 MB. Please choose a recording under 3 minutes."
+        "File is larger than 100 MB. Please choose an audio or video clip under 3 minutes."
       );
       return;
     }
@@ -683,7 +683,7 @@ export default function SpeechRecorder({
 
             {devicesChecked && audioInputs.length === 0 && (
               <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/80 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300">
-                <span>No mic detected (open localhost:5173 or upload audio)</span>
+                <span>No mic detected (open localhost:5173 or upload audio/video)</span>
                 <button
                   type="button"
                   onClick={refreshAudioDevices}
@@ -917,10 +917,10 @@ export default function SpeechRecorder({
                 }`}
               >
                 <Upload className="h-4 w-4 text-indigo-600 dark:text-teal-400" />
-                <span>Upload Audio File</span>
+                <span>Upload Audio / Video</span>
                 <input
                   type="file"
-                  accept="audio/*,.webm,.wav,.mp3,.m4a,.ogg"
+                  accept="audio/*,video/*,.webm,.wav,.mp3,.m4a,.mp4,.mov,.mkv,.avi,.ogg"
                   onChange={handleFileUpload}
                   disabled={isAnalyzing}
                   className="sr-only"
@@ -991,7 +991,7 @@ export default function SpeechRecorder({
         </AnimatePresence>
       </div>
 
-      {/* Audio Playback Preview */}
+      {/* Audio / Video Playback Preview */}
       <AnimatePresence>
         {audioUrl && !isRecording && (
           <motion.div
@@ -1008,15 +1008,30 @@ export default function SpeechRecorder({
                 {audioFilename}
               </Badge>
             </div>
-            <audio
-              ref={audioElementRef}
-              controls
-              src={audioUrl}
-              onTimeUpdate={(e) =>
-                onPlaybackTimeChange?.(e.currentTarget.currentTime)
-              }
-              className="w-full"
-            />
+            {Boolean(
+              audioBlob?.type?.startsWith("video/") ||
+                /\.(mp4|mov|mkv|avi)$/i.test(audioFilename || "")
+            ) ? (
+              <video
+                ref={audioElementRef}
+                controls
+                src={audioUrl}
+                onTimeUpdate={(e) =>
+                  onPlaybackTimeChange?.(e.currentTarget.currentTime)
+                }
+                className="max-h-64 w-full rounded-xl bg-black/5 dark:bg-black/40"
+              />
+            ) : (
+              <audio
+                ref={audioElementRef}
+                controls
+                src={audioUrl}
+                onTimeUpdate={(e) =>
+                  onPlaybackTimeChange?.(e.currentTarget.currentTime)
+                }
+                className="w-full"
+              />
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -1120,10 +1135,10 @@ export default function SpeechRecorder({
 
                       <label className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60">
                         <Upload className="h-3.5 w-3.5" />
-                        <span>Upload Audio File Instead</span>
+                        <span>Upload Audio / Video Instead</span>
                         <input
                           type="file"
-                          accept="audio/*,.webm,.wav,.mp3,.m4a,.ogg"
+                          accept="audio/*,video/*,.webm,.wav,.mp3,.m4a,.mp4,.mov,.mkv,.avi,.ogg"
                           onChange={handleFileUpload}
                           className="sr-only"
                         />
@@ -1147,8 +1162,8 @@ export default function SpeechRecorder({
                       is turned on.
                     </li>
                     <li>
-                      Or use <strong>Upload Audio File</strong> above to test without
-                      a microphone.
+                      Or use <strong>Upload Audio / Video</strong> above to test
+                      without a microphone.
                     </li>
                   </ul>
                 )}

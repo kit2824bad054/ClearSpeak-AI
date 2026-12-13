@@ -131,6 +131,48 @@ def init_db(db_path: str | Path | None = None) -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS grammar_cache (
+                cache_key TEXT PRIMARY KEY,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS grammar_mistakes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                attempt_id INTEGER,
+                created_at TEXT NOT NULL,
+                original TEXT NOT NULL,
+                corrected TEXT NOT NULL,
+                flagged_sentence TEXT NOT NULL,
+                corrected_sentence TEXT NOT NULL,
+                category TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                practiced_count INTEGER NOT NULL DEFAULT 0,
+                mastered INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS grammar_checks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                attempt_id INTEGER,
+                created_at TEXT NOT NULL,
+                grammar_score REAL NOT NULL,
+                mistake_count INTEGER NOT NULL,
+                word_count INTEGER NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+            """
+        )
         conn.commit()
 
 
@@ -1037,3 +1079,412 @@ def get_weekly_leaderboard(
     for idx, entry in enumerate(entries[:limit], start=1):
         ranked.append({"rank": idx, **entry})
     return ranked
+
+
+def get_cached_grammar(
+    cache_key: str, db_path: str | Path | None = None
+) -> dict[str, Any] | None:
+    """Return a cached grammar analysis payload by hash key, or None on cache miss."""
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT result_json FROM grammar_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        parsed = json.loads(row["result_json"])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def save_cached_grammar(
+    cache_key: str,
+    result: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> None:
+    """Persist a grammar analysis result in SQLite cache (transcript text only)."""
+    init_db(db_path)
+    created_at = datetime.now(timezone.utc).isoformat()
+    payload_json = json.dumps(result)
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO grammar_cache (cache_key, result_json, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                result_json = excluded.result_json,
+                created_at = excluded.created_at
+            """,
+            (cache_key, payload_json, created_at),
+        )
+        conn.commit()
+
+
+def _resolve_corrected_sentence(
+    mistake: dict[str, Any],
+    flagged_lookup: dict[str, str],
+) -> str:
+    flagged = str(mistake.get("sentence") or "").strip()
+    if flagged and flagged in flagged_lookup:
+        return flagged_lookup[flagged]
+    orig = str(mistake.get("original") or "")
+    sugg = str(mistake.get("suggested_correction") or "")
+    if flagged and orig and sugg and orig in flagged:
+        return flagged.replace(orig, sugg, 1)
+    return sugg or flagged or orig
+
+
+def save_user_grammar_results(
+    user_id: int,
+    grammar_result: dict[str, Any],
+    attempt_id: int | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Persist each grammar mistake and check summary in SQLite per user."""
+    init_db(db_path)
+    created_at = datetime.now(timezone.utc).isoformat()
+    score = float(grammar_result.get("score") or 0.0)
+    mistakes = list(grammar_result.get("mistakes") or [])
+    word_count = int(grammar_result.get("word_count") or 0)
+
+    flagged_lookup: dict[str, str] = {}
+    for item in grammar_result.get("flagged_sentences") or []:
+        if isinstance(item, dict):
+            f_sent = str(item.get("flagged_sentence") or "").strip()
+            c_sent = str(item.get("corrected_sentence") or "").strip()
+            if f_sent and c_sent:
+                flagged_lookup[f_sent] = c_sent
+
+    with _connect(db_path) as conn:
+        if attempt_id is not None:
+            existing = conn.execute(
+                "SELECT id FROM grammar_checks WHERE user_id = ? AND attempt_id = ?",
+                (user_id, attempt_id),
+            ).fetchone()
+            if existing is not None:
+                return {"saved_count": 0, "skipped_duplicate": True}
+
+        conn.execute(
+            """
+            INSERT INTO grammar_checks (
+                user_id, attempt_id, created_at, grammar_score, mistake_count, word_count
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, attempt_id, created_at, score, len(mistakes), word_count),
+        )
+
+        for m in mistakes:
+            original = str(m.get("original") or "").strip()
+            corrected = str(m.get("suggested_correction") or "").strip()
+            flagged_sentence = str(m.get("sentence") or original).strip()
+            corrected_sentence = _resolve_corrected_sentence(m, flagged_lookup)
+            category = str(m.get("category") or "word choice").strip().lower()
+            reason = str(m.get("reason") or "").strip()
+            conn.execute(
+                """
+                INSERT INTO grammar_mistakes (
+                    user_id, attempt_id, created_at, original, corrected,
+                    flagged_sentence, corrected_sentence, category, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    attempt_id,
+                    created_at,
+                    original,
+                    corrected,
+                    flagged_sentence,
+                    corrected_sentence,
+                    category,
+                    reason,
+                ),
+            )
+        conn.commit()
+
+    return {"saved_count": len(mistakes), "skipped_duplicate": False}
+
+
+def _row_to_mistake(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "attempt_id": row["attempt_id"],
+        "created_at": str(row["created_at"]),
+        "original": str(row["original"]),
+        "corrected": str(row["corrected"]),
+        "flagged_sentence": str(row["flagged_sentence"]),
+        "corrected_sentence": str(row["corrected_sentence"]),
+        "category": str(row["category"]),
+        "reason": str(row["reason"]),
+        "practiced_count": int(row["practiced_count"]),
+        "mastered": bool(row["mastered"]),
+    }
+
+
+def get_grammar_notebook(
+    user_id: int,
+    today_date: date | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return user's mistake notebook grouped by category, counts over time, and weekly chart."""
+    init_db(db_path)
+    today = today_date or datetime.now(timezone.utc).date()
+
+    with _connect(db_path) as conn:
+        mistake_rows = conn.execute(
+            """
+            SELECT * FROM grammar_mistakes
+            WHERE user_id = ?
+            ORDER BY id DESC
+            """,
+            (user_id,),
+        ).fetchall()
+        check_rows = conn.execute(
+            """
+            SELECT * FROM grammar_checks
+            WHERE user_id = ?
+            ORDER BY id ASC
+            """,
+            (user_id,),
+        ).fetchall()
+
+    mistakes = [_row_to_mistake(r) for r in mistake_rows]
+
+    # Count recurring patterns across the user's mistakes
+    pattern_counts: dict[tuple[str, str, str], int] = {}
+    for m in mistakes:
+        pkey = (
+            m["category"],
+            m["original"].lower(),
+            m["corrected"].lower(),
+        )
+        pattern_counts[pkey] = pattern_counts.get(pkey, 0) + 1
+
+    # Group mistakes by category with daily counts over time
+    grouped: dict[str, dict[str, Any]] = {}
+    for m in mistakes:
+        cat = m["category"]
+        m_date = _parse_attempt_date(m["created_at"]) or today
+        m_date_iso = m_date.isoformat()
+        pkey = (cat, m["original"].lower(), m["corrected"].lower())
+        item = {**m, "occurrences": pattern_counts[pkey]}
+
+        if cat not in grouped:
+            grouped[cat] = {
+                "category": cat,
+                "total_count": 0,
+                "mastered_count": 0,
+                "counts_by_date": {},
+                "mistakes": [],
+            }
+        bucket = grouped[cat]
+        bucket["total_count"] += 1
+        if m["mastered"]:
+            bucket["mastered_count"] += 1
+        bucket["counts_by_date"][m_date_iso] = (
+            bucket["counts_by_date"].get(m_date_iso, 0) + 1
+        )
+        bucket["mistakes"].append(item)
+
+    # Last 7 days calendar buckets for consistent over-time plotting
+    last_7_days = [today - timedelta(days=offset) for offset in range(6, -1, -1)]
+    last_7_isos = [d.isoformat() for d in last_7_days]
+
+    categories_list: list[dict[str, Any]] = []
+    for bucket in grouped.values():
+        counts_by_date = bucket.pop("counts_by_date")
+        all_dates = sorted(set(last_7_isos) | set(counts_by_date.keys()))
+        over_time = [
+            {
+                "date": d_iso,
+                "label": date.fromisoformat(d_iso).strftime("%b %d"),
+                "count": counts_by_date.get(d_iso, 0),
+            }
+            for d_iso in all_dates
+        ]
+        categories_list.append(
+            {
+                **bucket,
+                "over_time": over_time,
+            }
+        )
+
+    categories_list.sort(
+        key=lambda c: (-c["total_count"], c["category"])
+    )
+
+    top_category = categories_list[0]["category"] if categories_list else None
+    if categories_list:
+        top = categories_list[0]
+        plural_suffix = "" if top["total_count"] == 1 else "s"
+        summary_insight = (
+            f"You make {top['category']} mistakes most often "
+            f"({top['total_count']} time{plural_suffix})."
+        )
+    elif check_rows:
+        summary_insight = (
+            "Great work! Your analyzed speech has zero grammar mistakes saved so far."
+        )
+    else:
+        summary_insight = (
+            "No grammar mistakes saved yet. Record or analyze speech to fill your Mistake Notebook."
+        )
+
+    # Weekly grammar improvement series (last 7 days)
+    scores_by_day: dict[str, list[float]] = {}
+    mistakes_by_day: dict[str, int] = {}
+    for row in check_rows:
+        c_date = _parse_attempt_date(str(row["created_at"] or "")) or today
+        c_iso = c_date.isoformat()
+        scores_by_day.setdefault(c_iso, []).append(float(row["grammar_score"] or 0.0))
+        mistakes_by_day[c_iso] = mistakes_by_day.get(c_iso, 0) + int(
+            row["mistake_count"] or 0
+        )
+
+    weekly_improvement: list[dict[str, Any]] = []
+    active_scores: list[float] = []
+    for d in last_7_days:
+        d_iso = d.isoformat()
+        day_scores = scores_by_day.get(d_iso, [])
+        avg_score = (
+            round(sum(day_scores) / len(day_scores), 1) if day_scores else None
+        )
+        if avg_score is not None:
+            active_scores.append(avg_score)
+        weekly_improvement.append(
+            {
+                "date": d_iso,
+                "label": d.strftime("%a %d"),
+                "avg_score": avg_score,
+                "mistake_count": mistakes_by_day.get(d_iso, 0),
+                "checks_count": len(day_scores),
+            }
+        )
+
+    improvement_delta = (
+        round(active_scores[-1] - active_scores[0], 1)
+        if len(active_scores) >= 2
+        else 0.0
+    )
+
+    practice_queue = sorted(
+        [
+            {**m, "occurrences": pattern_counts[(m["category"], m["original"].lower(), m["corrected"].lower())]}
+            for m in mistakes
+        ],
+        key=lambda item: (item["mastered"], -item["occurrences"], -item["id"]),
+    )
+
+    return {
+        "total_mistakes": len(mistakes),
+        "mastered_mistakes": sum(1 for m in mistakes if m["mastered"]),
+        "checks_count": len(check_rows),
+        "top_category": top_category,
+        "summary_insight": summary_insight,
+        "categories": categories_list,
+        "practice_queue": practice_queue,
+        "weekly_improvement": weekly_improvement,
+        "weekly_stats": {
+            "latest_score": active_scores[-1] if active_scores else None,
+            "improvement_delta": improvement_delta,
+        },
+    }
+
+
+def award_grammar_practice_xp(
+    user_id: int,
+    mistake_id: int | None = None,
+    accuracy: float = 100.0,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Mark a grammar mistake as practiced/mastered and award XP to the user."""
+    init_db(db_path)
+    created_at = datetime.now(timezone.utc).isoformat()
+    reasons: list[dict[str, Any]] = []
+    updated_mistake: dict[str, Any] | None = None
+
+    with _connect(db_path) as conn:
+        user_row = conn.execute(
+            "SELECT xp FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        prev_xp = int(user_row["xp"]) if user_row is not None else 0
+
+        was_mastered = False
+        if mistake_id is not None:
+            m_row = conn.execute(
+                "SELECT * FROM grammar_mistakes WHERE id = ? AND user_id = ?",
+                (mistake_id, user_id),
+            ).fetchone()
+            if m_row is not None:
+                was_mastered = bool(m_row["mastered"])
+                conn.execute(
+                    """
+                    UPDATE grammar_mistakes
+                    SET practiced_count = practiced_count + 1, mastered = 1
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (mistake_id, user_id),
+                )
+                refreshed = conn.execute(
+                    "SELECT * FROM grammar_mistakes WHERE id = ? AND user_id = ?",
+                    (mistake_id, user_id),
+                ).fetchone()
+                if refreshed is not None:
+                    updated_mistake = _row_to_mistake(refreshed)
+
+        if not was_mastered:
+            base_xp = 25
+            xp_earned = base_xp
+            reasons.append({"label": "Corrected sentence mastered", "xp": base_xp})
+            if accuracy >= 95.0:
+                bonus = 10
+                xp_earned += bonus
+                reasons.append({"label": "Exact spoken match bonus", "xp": bonus})
+        else:
+            xp_earned = 10
+            reasons.append({"label": "Grammar review practice", "xp": 10})
+
+        conn.execute(
+            """
+            INSERT INTO xp_events (user_id, created_at, amount, reason, challenge_key)
+            VALUES (?, ?, ?, ?, NULL)
+            """,
+            (user_id, created_at, xp_earned, "grammar_practice"),
+        )
+        new_xp = prev_xp + xp_earned
+        if user_row is not None:
+            conn.execute(
+                "UPDATE users SET xp = ? WHERE id = ?", (new_xp, user_id)
+            )
+        conn.commit()
+
+    before_info = calculate_level_info(prev_xp)
+    after_info = calculate_level_info(new_xp)
+
+    return {
+        "xp_earned": xp_earned,
+        "xp_reasons": reasons,
+        "xp_info": after_info,
+        "leveled_up": after_info["level"] > before_info["level"],
+        "previous_level": before_info["level"],
+        "new_level": after_info["level"],
+        "mistake": updated_mistake,
+    }
+
+
+def delete_grammar_mistake(
+    mistake_id: int,
+    user_id: int,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Delete a saved grammar mistake owned by user_id."""
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        cursor = conn.execute(
+            "DELETE FROM grammar_mistakes WHERE id = ? AND user_id = ?",
+            (mistake_id, user_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0

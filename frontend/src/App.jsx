@@ -3,6 +3,7 @@ import {
   AudioLines,
   Award,
   BarChart3,
+  BookOpen,
   CheckCircle2,
   Dumbbell,
   Flame,
@@ -33,6 +34,7 @@ import CoachChatPanel from "./components/CoachChatPanel";
 import DrillsPage from "./components/DrillsPage";
 import GamesPage from "./components/GamesPage";
 import HistoryPage from "./components/HistoryPage";
+import MistakeNotebookPage from "./components/MistakeNotebookPage";
 import PracticeFeedbackCard from "./components/PracticeFeedbackCard";
 import PracticeModePanel from "./components/PracticeModePanel";
 import ProtectedRoute from "./components/ProtectedRoute";
@@ -153,6 +155,17 @@ const SAMPLE_REPORT = {
       },
     },
   },
+  grammar: {
+    transcript:
+      "Hello everyone, um today I want to like share my project idea. Basically, ClearSpeak AI helps students practice speaking clearly and, actually, build confidence.",
+    score: 100,
+    max_score: 100,
+    word_count: 24,
+    mistake_count: 0,
+    mistakes: [],
+    flagged_sentences: [],
+    cached: true,
+  },
 };
 
 function getInitialTheme() {
@@ -204,6 +217,8 @@ function DashboardShell({ isDark, onToggleTheme }) {
   const activeTab =
     location.pathname === "/history"
       ? "history"
+      : location.pathname === "/notebook"
+      ? "notebook"
       : location.pathname === "/drills"
       ? "drills"
       : location.pathname === "/games"
@@ -368,23 +383,30 @@ function DashboardShell({ isDark, onToggleTheme }) {
     [authFetch]
   );
 
+  const notifyXpReward = useCallback(
+    (data) => {
+      if (data?.leveled_up) {
+        playLevelUpFanfare();
+        setLevelUpEvent({
+          previousLevel: data.previous_level,
+          newLevel: data.new_level,
+          xpEarned: data.xp_earned,
+          xpInfo: data.xp_info,
+        });
+      } else if (data?.newly_unlocked_badges?.length > 0) {
+        playBadgeUnlockChime();
+      } else if (data?.xp_earned > 0) {
+        playXpChime();
+      }
+      fetchGamification();
+    },
+    [fetchGamification]
+  );
+
   const handleAnalysisComplete = (data) => {
     setAnalysisResult(data);
     setScriptDiffResult(null);
-    if (data?.leveled_up) {
-      playLevelUpFanfare();
-      setLevelUpEvent({
-        previousLevel: data.previous_level,
-        newLevel: data.new_level,
-        xpEarned: data.xp_earned,
-        xpInfo: data.xp_info,
-      });
-    } else if (data?.newly_unlocked_badges?.length > 0) {
-      playBadgeUnlockChime();
-    } else if (data?.xp_earned > 0) {
-      playXpChime();
-    }
-    fetchGamification();
+    notifyXpReward(data);
     if (practiceMode === "script" && scriptText.trim()) {
       runScriptComparison(scriptText, data.transcript?.text || "");
     } else if (
@@ -474,6 +496,13 @@ function DashboardShell({ isDark, onToggleTheme }) {
       label: "Practice Studio",
       subtitle: "Record & AI Coach",
       icon: Mic,
+    },
+    {
+      id: "notebook",
+      path: "/notebook",
+      label: "Mistake Notebook",
+      subtitle: "Grammar Trends & XP",
+      icon: BookOpen,
     },
     {
       id: "drills",
@@ -804,6 +833,8 @@ function DashboardShell({ isDark, onToggleTheme }) {
             <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
               {activeTab === "record"
                 ? "Practice Studio"
+                : activeTab === "notebook"
+                ? "Mistake Notebook"
                 : activeTab === "drills"
                 ? "Daily Drills"
                 : activeTab === "games"
@@ -813,6 +844,8 @@ function DashboardShell({ isDark, onToggleTheme }) {
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {activeTab === "record"
                 ? "Record speech, see real-time waveform metrics, and coach with Gemini."
+                : activeTab === "notebook"
+                ? "Track recurring grammar categories over time and practice fixes aloud for XP."
                 : activeTab === "drills"
                 ? "Warm up your voice with tongue twisters, breath pacing, and weakest-area drills."
                 : activeTab === "games"
@@ -1053,6 +1086,7 @@ function DashboardShell({ isDark, onToggleTheme }) {
                   <AnalysisReport
                     result={analysisResult}
                     practiceFeedback={practiceFeedback}
+                    backendConnected={status === "connected"}
                     isDark={isDark}
                     hasSessionAudio={Boolean(
                       sessionAudioUrl && !analysisResult?.is_sample
@@ -1137,6 +1171,20 @@ function DashboardShell({ isDark, onToggleTheme }) {
                   </Card>
                 )}
               </motion.div>
+            ) : activeTab === "notebook" ? (
+              <motion.div
+                key="notebook-tab"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.25 }}
+              >
+                <MistakeNotebookPage
+                  backendConnected={status === "connected"}
+                  isDark={isDark}
+                  onXpReward={notifyXpReward}
+                />
+              </motion.div>
             ) : activeTab === "drills" ? (
               <motion.div
                 key="drills-tab"
@@ -1201,6 +1249,8 @@ function DashboardShell({ isDark, onToggleTheme }) {
                 <span>
                   {item.id === "record"
                     ? "Studio"
+                    : item.id === "notebook"
+                    ? "Notebook"
                     : item.id === "drills"
                     ? "Drills"
                     : item.id === "games"
@@ -1239,6 +1289,14 @@ export default function App() {
           />
           <Route
             path="/"
+            element={
+              <ProtectedRoute>
+                <DashboardShell isDark={isDark} onToggleTheme={toggleTheme} />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/notebook"
             element={
               <ProtectedRoute>
                 <DashboardShell isDark={isDark} onToggleTheme={toggleTheme} />

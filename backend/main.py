@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from analyzer import analyze_speech, compare_attempts, compare_script
 from drills import build_drills_payload
+from grammar import GrammarServiceError, check_transcript_grammar
 from auth import (
     create_access_token,
     get_current_user,
@@ -38,30 +39,44 @@ from coach import (
 )
 from database import (
     DuplicateEmailError,
+    award_grammar_practice_xp,
     award_session_xp,
     compute_progress_stats,
     create_user,
     delete_attempt,
+    delete_grammar_mistake,
     get_attempt_by_id,
     get_attempts,
     get_goals,
+    get_grammar_notebook,
     get_user_by_email,
     get_user_gamification,
     get_weekly_leaderboard,
     init_db,
     save_attempt,
     save_goals,
+    save_user_grammar_results,
     set_leaderboard_opt_in,
 )
 from transcriber import SUPPORTED_LANGUAGES, transcribe_audio
 
 MAX_RECORDING_SECONDS = 180.0  # 3-minute limit
 TARGET_SAMPLE_RATE = 16000
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB safety limit
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB safety limit (supports video uploads)
 FFMPEG_TIMEOUT_SECONDS = 30
 SILENCE_PEAK_THRESHOLD = 1e-4
 SILENCE_RMS_THRESHOLD = 1e-4
-ALLOWED_AUDIO_EXTENSIONS = {".webm", ".wav", ".mp3", ".ogg", ".m4a", ".mp4"}
+ALLOWED_AUDIO_EXTENSIONS = {
+    ".webm",
+    ".wav",
+    ".mp3",
+    ".ogg",
+    ".m4a",
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".avi",
+}
 
 DEFAULT_CORS_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
 CORS_ORIGINS = [
@@ -224,6 +239,7 @@ def _convert_to_16khz_wav(input_path: Path, output_wav_path: Path) -> None:
                 "-y",
                 "-i",
                 str(input_path),
+                "-vn",
                 "-ar",
                 str(TARGET_SAMPLE_RATE),
                 "-ac",
@@ -249,9 +265,18 @@ def _convert_to_16khz_wav(input_path: Path, output_wav_path: Path) -> None:
         or not output_wav_path.exists()
         or output_wav_path.stat().st_size == 0
     ):
+        stderr_lower = (result.stderr or "").lower()
+        if (
+            "does not contain any stream" in stderr_lower
+            or "output file #0 does not contain" in stderr_lower
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded video or file has no audio track to analyze.",
+            )
         raise HTTPException(
             status_code=400,
-            detail="Could not decode the uploaded audio file. Please upload a valid webm recording.",
+            detail="Could not decode the uploaded audio or video file. Please upload a valid webm, wav, mp3, m4a, ogg, mp4, mov, mkv, or avi file.",
         )
 
 
@@ -391,7 +416,7 @@ def analyze_audio(
     language: str = Form("en"),
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Accept browser-recorded audio (webm), convert to 16 kHz WAV, transcribe, and analyze."""
+    """Accept browser-recorded audio or uploaded audio/video, convert to 16 kHz WAV, transcribe, and analyze."""
     raw_lang = language if isinstance(language, str) else "en"
     selected_language = raw_lang.strip().lower() or "en"
     if selected_language not in SUPPORTED_LANGUAGES:
@@ -404,7 +429,7 @@ def analyze_audio(
     if content_type.startswith(("text/", "image/")):
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file type. Please upload a recorded webm audio file.",
+            detail="Unsupported file type. Please upload an audio or video file.",
         )
 
     # Read at most MAX_UPLOAD_BYTES + 1 bytes so oversized payloads cannot exhaust RAM
@@ -412,13 +437,13 @@ def analyze_audio(
     if not contents:
         raise HTTPException(
             status_code=400,
-            detail="Uploaded audio file is empty. Please record some audio and try again.",
+            detail="Uploaded file is empty. Please record speech or upload a valid audio/video file.",
         )
 
     if len(contents) > MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
-            detail="Uploaded file is too large. Recordings must be 3 minutes or shorter.",
+            detail="Uploaded file is too large (max 100 MB). Recordings must be 3 minutes or shorter.",
         )
 
     return _process_uploaded_audio(
@@ -599,14 +624,14 @@ class ChatRequest(BaseModel):
 
 
 def _run_coach_call(fn, *args, **kwargs) -> Any:
-    """Translate coach exceptions into clean HTTP status codes."""
+    """Translate coach and grammar AI exceptions into clean HTTP status codes."""
     try:
         return fn(*args, **kwargs)
     except CoachConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CoachRateLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except CoachAPIError as exc:
+    except (CoachAPIError, GrammarServiceError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
@@ -659,6 +684,87 @@ def suggest_coach_upgrades(
         clarity_score=payload.clarity_score,
         pace_wpm=payload.pace_wpm,
     )
+
+
+class GrammarCheckRequest(BaseModel):
+    transcript: str = Field(..., min_length=1, max_length=20000)
+    attempt_id: int | None = None
+
+
+class GrammarPracticeCompleteRequest(BaseModel):
+    mistake_id: int | None = None
+    target_sentence: str = Field(..., min_length=1, max_length=2000)
+    spoken_text: str = Field(..., min_length=1, max_length=2000)
+    accuracy: float = Field(..., ge=0.0, le=100.0)
+
+
+@app.post("/grammar")
+def check_grammar(
+    payload: GrammarCheckRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Check spoken transcript grammar and save the user's mistakes in SQLite."""
+    transcript = payload.transcript.strip()
+    if not transcript:
+        raise HTTPException(
+            status_code=400,
+            detail="Transcript is empty and cannot be checked for grammar.",
+        )
+
+    result = _run_coach_call(check_transcript_grammar, transcript=transcript)
+    save_user_grammar_results(
+        user_id=current_user["id"],
+        grammar_result=result,
+        attempt_id=payload.attempt_id,
+    )
+    return result
+
+
+@app.get("/grammar/notebook")
+def read_grammar_notebook(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return the signed-in user's Mistake Notebook grouped by category + weekly improvement."""
+    return get_grammar_notebook(user_id=current_user["id"])
+
+
+@app.post("/grammar/practice/complete")
+def complete_grammar_practice(
+    payload: GrammarPracticeCompleteRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Verify aloud practice completion for a corrected sentence and award XP."""
+    if not payload.spoken_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="No spoken words were detected. Please say the sentence aloud.",
+        )
+    if payload.accuracy < 70.0:
+        raise HTTPException(
+            status_code=400,
+            detail="Try speaking the full corrected sentence clearly (at least 70% match) to earn XP.",
+        )
+
+    return award_grammar_practice_xp(
+        user_id=current_user["id"],
+        mistake_id=payload.mistake_id,
+        accuracy=payload.accuracy,
+    )
+
+
+@app.delete("/grammar/mistakes/{mistake_id}")
+def remove_grammar_mistake(
+    mistake_id: int,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Delete a saved mistake from the user's Mistake Notebook."""
+    deleted = delete_grammar_mistake(mistake_id, user_id=current_user["id"])
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Grammar mistake {mistake_id} was not found.",
+        )
+    return {"status": "deleted", "id": mistake_id}
 
 
 PracticeMode = Literal["interview", "presentation", "self_introduction"]

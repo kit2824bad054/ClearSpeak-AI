@@ -346,6 +346,68 @@ class TestAnalyzeEndpoint(unittest.TestCase):
             self.assertEqual(len(created_dirs), 1)
             self.assertFalse(created_dirs[0].exists())
 
+    def test_video_mp4_upload_extracts_audio_with_vn_flag(self):
+        upload = _make_upload_file(
+            b"fake mp4 video bytes", filename="presentation.mp4", content_type="video/mp4"
+        )
+        captured_cmds: list[list[str]] = []
+        fake_transcript = {
+            "text": "Good morning everyone",
+            "language": "en",
+            "duration": 2.0,
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 2.0,
+                    "text": "Good morning everyone",
+                    "words": [
+                        {"word": "Good", "start": 0.0, "end": 0.5},
+                        {"word": "morning", "start": 0.6, "end": 1.1},
+                        {"word": "everyone", "start": 1.2, "end": 1.9},
+                    ],
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as db_tmp:
+            test_db_path = Path(db_tmp) / "test_video.db"
+            with patch.object(database, "get_db_path", return_value=test_db_path), patch.object(
+                main.shutil, "which", return_value="ffmpeg"
+            ), patch.object(
+                main.subprocess, "run", side_effect=_make_fake_ffmpeg(2.0, 0.3, captured_cmds)
+            ), patch.object(
+                main, "transcribe_audio", return_value=fake_transcript
+            ):
+                response = main.analyze_audio(upload, current_user=TEST_USER)
+
+        self.assertEqual(len(captured_cmds), 1)
+        cmd = captured_cmds[0]
+        self.assertIn("-vn", cmd)
+        self.assertTrue(any(part.endswith("input.mp4") for part in cmd))
+        self.assertEqual(response["analysis"]["pace"]["word_count"], 3)
+
+    def test_video_without_audio_track_returns_clear_400(self):
+        upload = _make_upload_file(
+            b"silent video bytes", filename="muted.mp4", content_type="video/mp4"
+        )
+
+        def no_audio_ffmpeg(cmd, **kwargs):
+            if isinstance(cmd, list) and "ffmpeg" in str(cmd[0]).lower():
+                return SimpleNamespace(
+                    returncode=1,
+                    stderr="Output file #0 does not contain any stream",
+                )
+            return REAL_SUBPROCESS_RUN(cmd, **kwargs)
+
+        with patch.object(main.shutil, "which", return_value="ffmpeg"), patch.object(
+            main.subprocess, "run", side_effect=no_audio_ffmpeg
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                main.analyze_audio(upload, current_user=TEST_USER)
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("no audio track", ctx.exception.detail.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
